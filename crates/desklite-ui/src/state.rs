@@ -11,11 +11,12 @@ use desklite_core::{
 };
 use desklite_win32::{
     AutostartStatus, DecodedIcon, DragTargetOutcome, FreeDesktopRenderItem, FreeDesktopSnapshot,
-    IconCache, all_desktop_dirs, extract_file_icon_pbgra, foreground_window_handle,
-    inspector_hwnd, invalidate_window_no_erase, is_ctrl_key_down, is_directly_on_desktop,
-    is_file_drag_active, is_popup_menu_hwnd, paste_files_to_directory_detailed,
-    post_window_message, resolve_dropped_item, scan_portal_directory, set_window_rect_no_z,
-    trash_files, user_desktop_dir,
+    IconCache, all_desktop_dirs, editable_rename_stem, extract_file_icon_pbgra,
+    foreground_window_handle, inspector_hwnd, invalidate_window_no_erase, is_ctrl_key_down,
+    is_directly_on_desktop, is_file_drag_active, is_popup_menu_hwnd,
+    paste_files_to_directory_detailed, post_window_message, rename_popup_hwnd,
+    resolve_dropped_item, scan_portal_directory, set_window_rect_no_z, trash_files,
+    user_desktop_dir,
 };
 use egui::{
     Color32, ColorImage, CornerRadius, Pos2, Stroke, TextureHandle, TextureOptions, Vec2,
@@ -250,15 +251,6 @@ pub struct FreeMarqueeState {
     pub base_selection: HashSet<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct FreeIconDragState {
-    pub origin_screen: (i32, i32),
-    pub last_screen: (i32, i32),
-    pub paths: Vec<String>,
-    pub start_positions: HashMap<String, Point>,
-    pub moved: bool,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct PopupOwnerState {
     pub popup_id: egui::Id,
@@ -359,7 +351,6 @@ pub struct SharedFenceState {
     pub free_selection_anchor: Option<String>,
     pub free_focus_path: Option<String>,
     pub free_marquee: Option<FreeMarqueeState>,
-    pub free_icon_drag: Option<FreeIconDragState>,
     pub free_type_ahead: Option<(String, Instant)>,
     pub free_last_bg_click: Option<Instant>,
     pub free_toast: Option<(String, Instant)>,
@@ -438,7 +429,6 @@ impl SharedFenceState {
             free_selection_anchor: None,
             free_focus_path: None,
             free_marquee: None,
-            free_icon_drag: None,
             free_type_ahead: None,
             free_last_bg_click: None,
             free_toast: None,
@@ -677,7 +667,6 @@ impl SharedFenceState {
     pub fn is_focus_clear_exempt(&self, scope: SelectionScope, ctx: Option<&egui::Context>) -> bool {
         if self.menu_popup_active
             || self.active_async_drag.is_some()
-            || self.free_icon_drag.is_some()
             || !self.item_reorder.is_empty()
             || self.free_marquee.is_some()
             || !self.marquee_drag.is_empty()
@@ -715,7 +704,11 @@ impl SharedFenceState {
         }
         let fg = foreground_window_handle();
         if fg != 0 {
-            if (self.helper_hwnd != 0 && fg == self.helper_hwnd) || is_popup_menu_hwnd(fg) {
+            let rename_hwnd = rename_popup_hwnd();
+            if (self.helper_hwnd != 0 && fg == self.helper_hwnd)
+                || (rename_hwnd != 0 && fg == rename_hwnd)
+                || is_popup_menu_hwnd(fg)
+            {
                 return true;
             }
             if let SelectionScope::Fence(fid) = scope
@@ -744,11 +737,12 @@ impl SharedFenceState {
                 .iter()
                 .map(|icon| {
                     let key = normalize_path_key(&icon.id);
-                    let display_name = Path::new(&icon.id)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| icon.id.clone());
+                    let stem = editable_rename_stem(Path::new(&icon.id));
+                    let display_name = if stem.is_empty() {
+                        icon.id.clone()
+                    } else {
+                        stem
+                    };
                     FreeDesktopRenderItem {
                         path: icon.id.clone(),
                         display_name,
@@ -881,7 +875,7 @@ impl SharedFenceState {
             return;
         }
         self.icon_workers_started = true;
-        for _ in 0..4 {
+        for _ in 0..2 {
             let queue = Arc::clone(&self.icon_queue);
             let inbox = Arc::clone(&self.icon_inbox);
             std::thread::spawn(move || {

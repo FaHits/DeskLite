@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
     DWMWA_EXCLUDED_FROM_PEEK, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
@@ -14,7 +14,10 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, RDW_INTERNALPAINT, RDW_INVALIDATE, RDW_NOERASE, RedrawWindow, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -22,26 +25,27 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_PROCESSKEY, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CBT_CREATEWNDW, CWPSTRUCT, CallNextHookEx, CallWindowProcW,
-    EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, FindWindowW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE,
-    GWLP_HWNDPARENT, GWLP_WNDPROC, GetClassNameW, GetCursorPos, GetDesktopWindow,
-    GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    HCBT_CREATEWND, HHOOK, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, IDC_ARROW, IsIconic, IsWindow,
-    IsWindowVisible, LoadCursorW, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, STYLESTRUCT,
-    SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
-    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOVING, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCPAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZING,
-    WM_STYLECHANGING, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU,
+    AllowSetForegroundWindow, CBT_CREATEWNDW, CHILDID_SELF, CWPSTRUCT, CallNextHookEx,
+    CallWindowProcW, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, FindWindowW, GW_HWNDNEXT, GW_HWNDPREV,
+    GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GWLP_WNDPROC, GetClassNameW, GetCursorPos,
+    GetDesktopWindow, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HCBT_CREATEWND, HHOOK, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
+    OBJID_WINDOW, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, STYLESTRUCT, SW_HIDE,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WINDOWPOS,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CREATE, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOVING, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZING, WM_STYLECHANGING, WM_SYSCOMMAND,
+    WM_WINDOWPOSCHANGING, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DLGFRAME, WS_EX_APPWINDOW,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
-use windows::core::{BOOL, HSTRING, PCSTR, w};
+use windows::core::{BOOL, HSTRING, PCSTR, PWSTR, w};
 
 use crate::desktop_listview::probe_desktop_window_tree;
 
@@ -76,6 +80,17 @@ static Z_REASSERT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static EXTERNAL_FG_NOTIFY_HWND: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
 static EXTERNAL_FG_NOTIFY_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RENAME_POPUP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static LAST_SHOW_REASSERT_TICK: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+pub fn set_rename_popup_hwnd(raw: isize) {
+    RENAME_POPUP_HWND.store(raw, std::sync::atomic::Ordering::Release);
+}
+
+pub fn rename_popup_hwnd() -> isize {
+    RENAME_POPUP_HWND.load(std::sync::atomic::Ordering::Acquire)
+}
 
 pub fn set_external_foreground_notify_target(hwnd: isize, msg: u32) {
     EXTERNAL_FG_NOTIFY_MSG.store(msg, std::sync::atomic::Ordering::Release);
@@ -206,6 +221,27 @@ pub fn enable_dark_popup_menus() {
         if let Some(set_mode) = GetProcAddress(uxtheme, PCSTR(135usize as *const u8)) {
             let f: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
             let _ = f(2); // PreferredAppMode::AllowDark
+        }
+        if let Some(flush) = GetProcAddress(uxtheme, PCSTR(136usize as *const u8)) {
+            let f: unsafe extern "system" fn() = std::mem::transmute(flush);
+            f();
+        }
+    }
+}
+
+/// Marks a Win32 window (`uxtheme.dll` ordinal 133 `AllowDarkModeForWindow`) so owned Win32
+/// popup menus inherit dark mode uniformly alongside Shell context menus.
+pub fn allow_dark_mode_for_window(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let Ok(uxtheme) = LoadLibraryW(w!("uxtheme.dll")) else {
+            return;
+        };
+        if let Some(allow_win) = GetProcAddress(uxtheme, PCSTR(133usize as *const u8)) {
+            let f: unsafe extern "system" fn(HWND, BOOL) -> BOOL = std::mem::transmute(allow_win);
+            let _ = f(HWND(raw_hwnd as *mut _), BOOL(1));
         }
         if let Some(flush) = GetProcAddress(uxtheme, PCSTR(136usize as *const u8)) {
             let f: unsafe extern "system" fn() = std::mem::transmute(flush);
@@ -668,6 +704,62 @@ unsafe fn is_desktop_shell_class(hwnd: HWND) -> bool {
     matches!(cls.as_str(), "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32")
 }
 
+/// Detects Wallpaper Engine renderer/host windows (`wallpaper32.exe` / `wallpaper64.exe`) so
+/// DeskLite does not treat live wallpaper host windows as external apps and sink behind them.
+unsafe fn is_wallpaper_host_window(hwnd: HWND) -> bool {
+    let mut pid: u32 = 0;
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return false;
+    }
+    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return false;
+    };
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = CloseHandle(proc_handle);
+    }
+    if !ok || len == 0 {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with("\\wallpaper64.exe") || lower.ends_with("\\wallpaper32.exe")
+}
+
+/// Shared classifier for genuine visible, non-topmost, non-toolwindow external app windows
+/// that must stay above DeskLite's desktop layer.
+unsafe fn classify_visible_app_window(hwnd: HWND) -> bool {
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
+        return false;
+    }
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0)) != 0 {
+        return false;
+    }
+    if unsafe { is_desktop_shell_class(hwnd) }
+        || unsafe { is_wallpaper_host_window(hwnd) }
+        || unsafe { is_window_cloaked(hwnd) }
+    {
+        return false;
+    }
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok()
+        && (rc.right - rc.left) > 1
+        && (rc.bottom - rc.top) > 1
+}
+
 unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
     let hr = unsafe {
@@ -700,8 +792,7 @@ unsafe fn visible_progman_hwnd() -> isize {
 
 struct DesktopZOrderAnalysis {
     live_owner: isize,
-    last_topmost: Option<HWND>,
-    last_visible_app: Option<HWND>,
+    visible_apps_bottom_up: Vec<HWND>,
     is_compliant: bool,
     chain: Vec<isize>,
 }
@@ -822,8 +913,7 @@ unsafe fn analyze_desktop_z_order(live_owner: isize) -> DesktopZOrderAnalysis {
         }
         return DesktopZOrderAnalysis {
             live_owner,
-            last_topmost: None,
-            last_visible_app: None,
+            visible_apps_bottom_up: Vec::new(),
             is_compliant: true,
             chain,
         };
@@ -832,8 +922,7 @@ unsafe fn analyze_desktop_z_order(live_owner: isize) -> DesktopZOrderAnalysis {
     let progman_visible = unsafe { visible_progman_hwnd() };
     let mut above_owner_raws = Vec::new();
     let mut app_hwnds = HashSet::new();
-    let mut last_topmost: Option<HWND> = None;
-    let mut last_visible_app: Option<HWND> = None;
+    let mut visible_apps_top_down = Vec::new();
     let mut saw_owner = false;
 
     let mut cur = match unsafe { GetTopWindow(None) } {
@@ -846,8 +935,7 @@ unsafe fn analyze_desktop_z_order(live_owner: isize) -> DesktopZOrderAnalysis {
             }
             return DesktopZOrderAnalysis {
                 live_owner,
-                last_topmost: None,
-                last_visible_app: None,
+                visible_apps_bottom_up: Vec::new(),
                 is_compliant: false,
                 chain,
             };
@@ -863,29 +951,18 @@ unsafe fn analyze_desktop_z_order(live_owner: isize) -> DesktopZOrderAnalysis {
         let is_ours = expected_set.contains(&raw) || visible_free == Some(raw);
         if is_ours {
             above_owner_raws.push(raw);
-        } else if unsafe { IsWindowVisible(cur).as_bool() } && !unsafe { IsIconic(cur).as_bool() }
-        {
-            let ex = unsafe { GetWindowLongPtrW(cur, GWL_EXSTYLE) } as u32;
-            if (ex & WS_EX_TOPMOST.0) != 0 {
-                last_topmost = Some(cur);
-            } else if !unsafe { is_desktop_shell_class(cur) } && !unsafe { is_window_cloaked(cur) }
-            {
-                let mut rc = RECT::default();
-                if unsafe { GetWindowRect(cur, &mut rc) }.is_ok()
-                    && (rc.right - rc.left) > 1
-                    && (rc.bottom - rc.top) > 1
-                {
-                    last_visible_app = Some(cur);
-                    app_hwnds.insert(raw);
-                    above_owner_raws.push(raw);
-                }
-            }
+        } else if unsafe { classify_visible_app_window(cur) } {
+            visible_apps_top_down.push(cur);
+            app_hwnds.insert(raw);
+            above_owner_raws.push(raw);
         }
         cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
             Ok(next) if !next.is_invalid() => next,
             _ => break,
         };
     }
+
+    visible_apps_top_down.reverse();
 
     let pref = PREFERRED_TOP_FENCE_HWND.load(std::sync::atomic::Ordering::Acquire);
     let preferred_top = (pref != 0).then_some(pref);
@@ -900,8 +977,7 @@ unsafe fn analyze_desktop_z_order(live_owner: isize) -> DesktopZOrderAnalysis {
 
     DesktopZOrderAnalysis {
         live_owner,
-        last_topmost,
-        last_visible_app,
+        visible_apps_bottom_up: visible_apps_top_down,
         is_compliant,
         chain,
     }
@@ -946,6 +1022,39 @@ impl Drop for ReassertingHwndGuard {
     }
 }
 
+/// Places `chain` sequentially below the lowest usable anchor in `candidate_anchors`
+/// (falling back only to `fallback_anchor`, never `HWND_TOP` or topmost windows).
+/// Only advances `prev = Some(w)` when placing `w` succeeds so one failed `SetWindowPos`
+/// never strands subsequent windows at an arbitrary Z-order.
+fn apply_z_chain_with_anchors(
+    chain: &[isize],
+    candidate_anchors: &[isize],
+    fallback_anchor: isize,
+    mut place_after: impl FnMut(isize, isize) -> bool,
+) {
+    let mut prev: Option<isize> = None;
+    for &w in chain {
+        let placed = if let Some(p) = prev {
+            place_after(w, p)
+        } else {
+            let mut ok = false;
+            for &cand in candidate_anchors {
+                if place_after(w, cand) {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                ok = place_after(w, fallback_anchor);
+            }
+            ok
+        };
+        if placed {
+            prev = Some(w);
+        }
+    }
+}
+
 /// Synchronously verifies and, only if out of layer order, restores the full desktop Z-order
 /// chain (`visible app windows > [Fence_1..k] > FreeDesktop > WorkerW/Progman`) in a single pass.
 pub fn reassert_desktop_z_order_sync() {
@@ -983,29 +1092,46 @@ pub fn reassert_desktop_z_order_sync() {
         }
     }
 
-    let mut prev = analysis
-        .last_visible_app
-        .or(analysis.last_topmost)
-        .unwrap_or(HWND_TOP);
-    for &raw in &analysis.chain {
-        let w = HWND(raw as *mut _);
-        if !unsafe { IsWindow(Some(w)).as_bool() } {
-            continue;
-        }
-        let _hwnd_guard = ReassertingHwndGuard::enter(raw);
-        let _ = unsafe {
-            SetWindowPos(
-                w,
-                Some(prev),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
-            )
-        };
-        prev = w;
-    }
+    let candidate_anchors: Vec<isize> = analysis
+        .visible_apps_bottom_up
+        .iter()
+        .filter(|&&h| unsafe { IsWindow(Some(h)).as_bool() })
+        .map(|h| h.0 as isize)
+        .collect();
+    let fallback_anchor = HWND_NOTOPMOST.0 as isize;
+    let chain_hwnds: Vec<isize> = analysis
+        .chain
+        .iter()
+        .copied()
+        .filter(|&raw| unsafe { IsWindow(Some(HWND(raw as *mut _))).as_bool() })
+        .collect();
+
+    apply_z_chain_with_anchors(
+        &chain_hwnds,
+        &candidate_anchors,
+        fallback_anchor,
+        |w_raw, anchor_raw| {
+            let w = HWND(w_raw as *mut _);
+            let anchor = HWND(anchor_raw as *mut _);
+            let _hwnd_guard = ReassertingHwndGuard::enter(w_raw);
+            unsafe {
+                SetWindowPos(
+                    w,
+                    Some(anchor),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOACTIVATE
+                        | SWP_NOSENDCHANGING
+                        | SWP_ASYNCWINDOWPOS,
+                )
+            }
+            .is_ok()
+        },
+    );
 }
 
 fn has_sibling_fence_above(
@@ -1089,7 +1215,6 @@ unsafe fn find_desktop_layer_anchor(
     let self_raw = self_hwnd.0 as isize;
     let is_free = free_raw != 0 && self_raw == free_raw;
 
-    let mut last_topmost: Option<HWND> = None;
     let mut last_visible_app: Option<HWND> = None;
     let mut last_bucket_fence: Option<HWND> = None;
 
@@ -1109,19 +1234,8 @@ unsafe fn find_desktop_layer_anchor(
         {
             last_bucket_fence = Some(cur);
         }
-        if !is_ours && unsafe { IsWindowVisible(cur).as_bool() } && !unsafe { IsIconic(cur).as_bool() } {
-            let ex = unsafe { GetWindowLongPtrW(cur, GWL_EXSTYLE) } as u32;
-            if (ex & WS_EX_TOPMOST.0) != 0 {
-                last_topmost = Some(cur);
-            } else if !unsafe { is_desktop_shell_class(cur) } && !unsafe { is_window_cloaked(cur) } {
-                let mut rc = RECT::default();
-                if unsafe { GetWindowRect(cur, &mut rc) }.is_ok()
-                    && (rc.right - rc.left) > 1
-                    && (rc.bottom - rc.top) > 1
-                {
-                    last_visible_app = Some(cur);
-                }
-            }
+        if !is_ours && unsafe { classify_visible_app_window(cur) } {
+            last_visible_app = Some(cur);
         }
         cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
             Ok(next) if !next.is_invalid() => next,
@@ -1132,12 +1246,9 @@ unsafe fn find_desktop_layer_anchor(
     if is_free {
         last_bucket_fence
             .or(last_visible_app)
-            .or(last_topmost)
-            .unwrap_or(HWND_TOP)
+            .unwrap_or(HWND_NOTOPMOST)
     } else {
-        last_visible_app
-            .or(last_topmost)
-            .unwrap_or(HWND_TOP)
+        last_visible_app.unwrap_or(HWND_NOTOPMOST)
     }
 }
 
@@ -1184,18 +1295,9 @@ unsafe fn is_strictly_in_desktop_layer(
         }
         if !fence_hwnds.contains(&next_raw)
             && next_raw != free_raw
-            && unsafe { IsWindowVisible(next).as_bool() }
-            && !unsafe { IsIconic(next).as_bool() }
-            && !unsafe { is_desktop_shell_class(next) }
-            && !unsafe { is_window_cloaked(next) }
+            && unsafe { classify_visible_app_window(next) }
         {
-            let mut rc = RECT::default();
-            if unsafe { GetWindowRect(next, &mut rc) }.is_ok()
-                && (rc.right - rc.left) > 1
-                && (rc.bottom - rc.top) > 1
-            {
-                return false;
-            }
+            return false;
         }
         cur = next;
     }
@@ -1220,15 +1322,16 @@ unsafe extern "system" fn desktop_z_win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
-    _id_object: i32,
-    _id_child: i32,
+    id_object: i32,
+    id_child: i32,
     _event_thread: u32,
-    _event_time: u32,
+    event_time: u32,
 ) {
     if event == EVENT_SYSTEM_FOREGROUND && !hwnd.is_invalid() {
         let raw = hwnd.0 as isize;
         let is_ours = is_free_desktop_hwnd(raw)
             || raw == inspector_hwnd()
+            || raw == rename_popup_hwnd()
             || lock_unpoisoned(orig_procs()).contains_key(&raw);
         if !is_ours && !is_popup_menu_hwnd(raw) {
             let notify_hwnd = EXTERNAL_FG_NOTIFY_HWND.load(std::sync::atomic::Ordering::Acquire);
@@ -1261,6 +1364,45 @@ unsafe extern "system" fn desktop_z_win_event_proc(
     if SELF_Z_REORDER_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
+    if is_in_size_move() {
+        DEFERRED_Z_AFTER_SIZEMOVE.store(true, std::sync::atomic::Ordering::Release);
+        return;
+    }
+    if event == EVENT_OBJECT_SHOW {
+        if id_object != OBJID_WINDOW.0
+            || id_child != CHILDID_SELF as i32
+            || hwnd.is_invalid()
+        {
+            return;
+        }
+        let raw = hwnd.0 as isize;
+        let is_ours = is_free_desktop_hwnd(raw)
+            || raw == inspector_hwnd()
+            || raw == rename_popup_hwnd()
+            || lock_unpoisoned(orig_procs()).contains_key(&raw);
+        if is_ours || is_popup_menu_hwnd(raw) {
+            return;
+        }
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if (style & WS_CHILD.0) != 0 || (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return;
+        }
+        if unsafe { is_desktop_shell_class(hwnd) } || unsafe { is_wallpaper_host_window(hwnd) } {
+            return;
+        }
+        let now_tick = u64::from(event_time);
+        let prev_tick = LAST_SHOW_REASSERT_TICK.load(std::sync::atomic::Ordering::Acquire);
+        if prev_tick != u64::MAX && now_tick.wrapping_sub(prev_tick) < 80 {
+            return;
+        }
+        LAST_SHOW_REASSERT_TICK.store(now_tick, std::sync::atomic::Ordering::Release);
+        if unsafe { are_desktop_windows_in_layer() } {
+            return;
+        }
+        post_reassert_all_fences_z();
+        return;
+    }
     if event == EVENT_OBJECT_REORDER {
         if hwnd.is_invalid() {
             return;
@@ -1270,16 +1412,12 @@ unsafe extern "system" fn desktop_z_win_event_proc(
             return;
         }
     }
-    if is_in_size_move() {
-        DEFERRED_Z_AFTER_SIZEMOVE.store(true, std::sync::atomic::Ordering::Release);
-        return;
-    }
     post_reassert_all_fences_z();
 }
 
 /// Installs OS event-driven WinEvent hooks on the calling message-loop thread
-/// (`EVENT_SYSTEM_FOREGROUND`, `EVENT_SYSTEM_MINIMIZESTART..=END`, and `WorkerW`/`Progman`
-/// `EVENT_OBJECT_REORDER`) so `Win+D` immediately keeps fences above `WorkerW` with 0% idle CPU.
+/// (`EVENT_SYSTEM_FOREGROUND`, `EVENT_SYSTEM_MINIMIZESTART..=END`, `EVENT_OBJECT_REORDER`,
+/// and `EVENT_OBJECT_SHOW`) so `Win+D` and newly shown apps keep fences in the desktop layer.
 pub fn install_desktop_z_win_event_hooks() -> DesktopZHookGuard {
     let mut hooks = Vec::new();
     let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -1287,6 +1425,7 @@ pub fn install_desktop_z_win_event_hooks() -> DesktopZHookGuard {
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         (EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER),
+        (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
     ];
     for (min_ev, max_ev) in ranges {
         let h = unsafe {
@@ -1614,30 +1753,43 @@ unsafe extern "system" fn bottom_subclass_proc(
         let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
         if REASSERTING_HWND.load(std::sync::atomic::Ordering::Acquire) == (hwnd.0 as isize) {
             // Coordinated Z-order pass is positioning this window explicitly.
-        } else if (wp.flags & SWP_NOZORDER).0 == 0 && owner_hwnd != 0 {
-            if is_in_size_move() {
-                wp.flags |= SWP_NOZORDER;
-                DEFERRED_Z_AFTER_SIZEMOVE.store(true, std::sync::atomic::Ordering::Release);
-            } else {
-                let live_owner = unsafe { resolve_live_owner(owner_hwnd) };
-                if live_owner != 0 && live_owner != owner_hwnd {
-                    if let Some(e) = lock_unpoisoned(orig_procs()).get_mut(&(hwnd.0 as isize)) {
-                        e.owner_hwnd = live_owner;
-                    }
-                    post_reassert_all_fences_z();
-                }
-                let fence_hwnds = snapshot_fence_hwnd_set();
-                let already_ok =
-                    unsafe { is_strictly_in_desktop_layer(hwnd, live_owner, &fence_hwnds) };
-                if already_ok {
+        } else if owner_hwnd != 0 {
+            let wants_top = wp.hwndInsertAfter == HWND_TOP;
+            let changing_z = (wp.flags & SWP_NOZORDER).0 == 0;
+            if changing_z || wants_top {
+                if is_in_size_move() {
                     wp.flags |= SWP_NOZORDER;
-                } else {
-                    let anchor =
-                        unsafe { find_desktop_layer_anchor(hwnd, live_owner, &fence_hwnds) };
-                    if anchor != hwnd {
-                        wp.hwndInsertAfter = anchor;
+                    if wants_top {
+                        wp.hwndInsertAfter = HWND_NOTOPMOST;
                     }
-                    post_reassert_all_fences_z();
+                    DEFERRED_Z_AFTER_SIZEMOVE.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    let live_owner = unsafe { resolve_live_owner(owner_hwnd) };
+                    if live_owner != 0 && live_owner != owner_hwnd {
+                        if let Some(e) = lock_unpoisoned(orig_procs()).get_mut(&(hwnd.0 as isize)) {
+                            e.owner_hwnd = live_owner;
+                        }
+                        post_reassert_all_fences_z();
+                    }
+                    let fence_hwnds = snapshot_fence_hwnd_set();
+                    let already_ok = !wants_top
+                        && unsafe { is_strictly_in_desktop_layer(hwnd, live_owner, &fence_hwnds) };
+                    if already_ok {
+                        wp.flags |= SWP_NOZORDER;
+                    } else {
+                        let anchor =
+                            unsafe { find_desktop_layer_anchor(hwnd, live_owner, &fence_hwnds) };
+                        if anchor != hwnd {
+                            wp.flags &= !SWP_NOZORDER;
+                            wp.hwndInsertAfter = anchor;
+                        } else {
+                            wp.flags |= SWP_NOZORDER;
+                            if wants_top {
+                                wp.hwndInsertAfter = HWND_NOTOPMOST;
+                            }
+                        }
+                        post_reassert_all_fences_z();
+                    }
                 }
             }
         }
@@ -2087,5 +2239,31 @@ mod tests {
         );
         assert!(ok2);
         assert_eq!(chain2, vec![102, 101, 103, 200]);
+    }
+
+    #[test]
+    fn apply_z_chain_skips_failing_anchors_and_never_promotes_on_err() {
+        let fallback = HWND_NOTOPMOST.0 as isize;
+        let top = HWND_TOP.0 as isize;
+        let mut placements: Vec<(isize, isize)> = Vec::new();
+        // Candidate 500 fails; candidate 501 succeeds. Fence 102 fails once; fence 103 must
+        // still attach after fence 101 (never advancing prev to failed 102).
+        apply_z_chain_with_anchors(&[101, 102, 103, 200], &[500, 501], fallback, |w, anchor| {
+            placements.push((w, anchor));
+            assert_ne!(anchor, top);
+            anchor != 500 && w != 102
+        });
+        assert_eq!(
+            placements,
+            vec![(101, 500), (101, 501), (102, 101), (103, 101), (200, 103)]
+        );
+
+        let mut empty_placements: Vec<(isize, isize)> = Vec::new();
+        apply_z_chain_with_anchors(&[101, 200], &[], fallback, |w, anchor| {
+            empty_placements.push((w, anchor));
+            assert_ne!(anchor, top);
+            true
+        });
+        assert_eq!(empty_placements, vec![(101, fallback), (200, 101)]);
     }
 }

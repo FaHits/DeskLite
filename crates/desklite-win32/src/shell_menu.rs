@@ -6,19 +6,21 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_MENU};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMF_ASYNCVERBSTATE, CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN, CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO,
-    CMINVOKECOMMANDINFOEX, GCS_VERBA, GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3,
-    ILFindLastID, ILFree, IShellFolder, SEE_MASK_UNICODE, SHBindToParent, SHGetDesktopFolder,
-    SHParseDisplayName,
+    CMF_ASYNCVERBSTATE, CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN,
+    CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
+    GCS_VERBA, GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, ILFindLastID, ILFree,
+    IShellFolder, SEE_MASK_UNICODE, SHBindToParent, SHGetDesktopFolder, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DeleteMenu, DestroyMenu, GetMenuItemCount, HMENU, InsertMenuW,
-    MENU_ITEM_FLAGS, MF_BYPOSITION, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL,
-    WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+    AppendMenuW, CreatePopupMenu, DeleteMenu, DestroyMenu, GetMenuInfo, GetMenuItemCount,
+    GetWindowThreadProcessId, HMENU, InsertMenuW, IsWindow, MENU_ITEM_FLAGS, MENUINFO,
+    MF_BYPOSITION, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MIM_STYLE, MNS_CHECKORBMP,
+    SW_SHOWNORMAL, SetMenuInfo, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
 };
 use windows::core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR};
 
@@ -275,6 +277,7 @@ pub fn handle_active_shell_menu_msg(
                         };
                         lazy.cm = Some(cm);
                     }
+                    apply_unified_menu_style(sub);
                 }
                 if unsafe { GetMenuItemCount(Some(sub)) } <= 0 {
                     let empty_lbl = HSTRING::from("无可用系统桌面项");
@@ -321,6 +324,44 @@ pub fn handle_active_shell_menu_msg(
     None
 }
 
+/// Ensures `owner_hwnd` belongs to the current thread before passing it to Shell COM
+/// (`GetUIObjectOf`, `CreateViewObject`, `InvokeCommand`) to prevent cross-thread message
+/// deadlocks with blocked UI threads or in-process shell extensions.
+fn resolve_same_thread_hwnd(owner_hwnd: HWND) -> HWND {
+    if owner_hwnd.is_invalid() || !unsafe { IsWindow(Some(owner_hwnd)).as_bool() } {
+        return HWND::default();
+    }
+    let owner_tid = unsafe { GetWindowThreadProcessId(owner_hwnd, None) };
+    let cur_tid = unsafe { GetCurrentThreadId() };
+    if owner_tid == cur_tid {
+        owner_hwnd
+    } else {
+        HWND::default()
+    }
+}
+
+/// Applies unified `MNS_CHECKORBMP` menu styling so checkmarks and item bitmaps share a
+/// single consistent gutter across pure DeskLite menus and hybrid Shell menus.
+pub fn apply_unified_menu_style(menu: HMENU) {
+    if menu.is_invalid() {
+        return;
+    }
+    let mut mi = MENUINFO {
+        cbSize: size_of::<MENUINFO>() as u32,
+        fMask: MIM_STYLE,
+        ..Default::default()
+    };
+    unsafe {
+        if GetMenuInfo(menu, &mut mi).is_ok() {
+            mi.dwStyle |= MNS_CHECKORBMP;
+            let _ = SetMenuInfo(menu, &mi);
+        } else {
+            mi.dwStyle = MNS_CHECKORBMP;
+            let _ = SetMenuInfo(menu, &mi);
+        }
+    }
+}
+
 fn ensure_sta_com() {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 }
@@ -330,6 +371,7 @@ fn acquire_items_context_menu(owner_hwnd: HWND, paths: &[String]) -> Option<ICon
         return None;
     }
     ensure_sta_com();
+    let safe_hwnd = resolve_same_thread_hwnd(owner_hwnd);
 
     let mut pidls = Vec::with_capacity(paths.len());
     for p in paths {
@@ -353,13 +395,14 @@ fn acquire_items_context_menu(owner_hwnd: HWND, paths: &[String]) -> Option<ICon
         child_pidls.push(last as *const ITEMIDLIST);
     }
 
-    unsafe { parent.GetUIObjectOf::<IContextMenu>(owner_hwnd, &child_pidls, None) }.ok()
+    unsafe { parent.GetUIObjectOf::<IContextMenu>(safe_hwnd, &child_pidls, None) }.ok()
 }
 
 pub fn acquire_desktop_background_context_menu(owner_hwnd: HWND) -> Option<IContextMenu> {
     ensure_sta_com();
+    let safe_hwnd = resolve_same_thread_hwnd(owner_hwnd);
     let desktop = unsafe { SHGetDesktopFolder() }.ok()?;
-    unsafe { desktop.CreateViewObject::<IContextMenu>(owner_hwnd) }.ok()
+    unsafe { desktop.CreateViewObject::<IContextMenu>(safe_hwnd) }.ok()
 }
 
 fn get_shell_command_verb(cm: &IContextMenu, id_cmd: u32) -> Option<String> {
@@ -416,10 +459,11 @@ pub fn invoke_shell_context_command(
         fmask |= CMIC_MASK_CONTROL_DOWN;
     }
 
+    let safe_hwnd = resolve_same_thread_hwnd(owner_hwnd);
     let ici = CMINVOKECOMMANDINFOEX {
         cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
         fMask: fmask,
-        hwnd: owner_hwnd,
+        hwnd: safe_hwnd,
         lpVerb: PCSTR(id_cmd as usize as *const u8),
         lpVerbW: PCWSTR(id_cmd as usize as *const u16),
         nShow: SW_SHOWNORMAL.0,
@@ -463,6 +507,7 @@ fn insert_custom_items_at_top(
                     let _ = unsafe { AppendMenuW(sub.0, MF_STRING, sid as usize, &wname) };
                 }
                 let sub_handle = sub.0;
+                apply_unified_menu_style(sub_handle);
                 let wlabel = HSTRING::from(label.as_str());
                 if unsafe {
                     InsertMenuW(
@@ -507,6 +552,7 @@ pub fn append_custom_items(
                     let _ = unsafe { AppendMenuW(sub.0, MF_STRING, sid as usize, &wname) };
                 }
                 let sub_handle = sub.0;
+                apply_unified_menu_style(sub_handle);
                 let wlabel = HSTRING::from(label.as_str());
                 if unsafe { AppendMenuW(menu, MF_POPUP, sub_handle.0 as usize, &wlabel) }.is_ok() {
                     ignored_menus.insert(sub_handle.0 as isize);
@@ -613,6 +659,7 @@ pub fn show_hybrid_shell_items_menu(
     fallback_items: &[CustomMenuItem],
     track_popup: impl FnOnce(HMENU) -> u32,
 ) -> HybridMenuOutcome {
+    let safe_hwnd = resolve_same_thread_hwnd(invoke_hwnd);
     let shift_down = is_vk_down(VK_SHIFT.0);
     let cached_hit = PREFETCHED_SHELL_MENU.with(|cell| {
         let taken = cell.borrow_mut().take();
@@ -625,7 +672,7 @@ pub fn show_hybrid_shell_items_menu(
 
     let (menu, cm_opt) = if let Some(cached) = cached_hit {
         (cached.menu, Some(cached.cm))
-    } else if let Some(pair) = build_shell_items_menu_pair(invoke_hwnd, paths, shift_down) {
+    } else if let Some(pair) = build_shell_items_menu_pair(safe_hwnd, paths, shift_down) {
         pair
     } else {
         return HybridMenuOutcome::Cancelled;
@@ -640,6 +687,7 @@ pub fn show_hybrid_shell_items_menu(
         let mut unused_ignored = HashSet::new();
         append_custom_items(menu.0, fallback_items, &mut unused_ignored);
     }
+    apply_unified_menu_style(menu.0);
 
     let selected = {
         let _shell_guard = if shell_ready {
@@ -670,7 +718,7 @@ pub fn show_hybrid_shell_items_menu(
             ShellVerbInterception::Copy => HybridMenuOutcome::InterceptedCopy { cut: false },
             ShellVerbInterception::Cut => HybridMenuOutcome::InterceptedCopy { cut: true },
             ShellVerbInterception::None => {
-                match invoke_shell_context_command(&cm, invoke_hwnd, id_cmd, x, y) {
+                match invoke_shell_context_command(&cm, safe_hwnd, id_cmd, x, y) {
                     Ok(()) => HybridMenuOutcome::ShellInvoked { verb },
                     Err(err) => HybridMenuOutcome::ShellFailed {
                         error: err.to_string(),

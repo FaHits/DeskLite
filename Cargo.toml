@@ -24,7 +24,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 cfb = "0.16.0"
 windows = "0.62.2"
 egui = "0.37.0"
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
 window-vibrancy = "0.8.1"
 raw-window-handle = "0.6.2"
 

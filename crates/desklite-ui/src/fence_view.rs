@@ -51,6 +51,24 @@ pub use crate::state::{
     format_fence_title,
 };
 
+fn refresh_spec_after_toggle(
+    fence_id: i32,
+    spec: &mut desklite_core::FenceSpec,
+    shared: &Arc<Mutex<SharedFenceState>>,
+) {
+    if let Some(updated) = lock_unpoisoned(shared)
+        .config
+        .fences
+        .iter()
+        .find(|f| f.id == fence_id)
+    {
+        spec.collapsed = updated.collapsed;
+        spec.rect = updated.rect;
+    } else {
+        spec.collapsed = !spec.collapsed;
+    }
+}
+
 fn ensure_fence_attached(fence_id: i32, shared: &Arc<Mutex<SharedFenceState>>) {
     let already = {
         let guard = lock_unpoisoned(shared);
@@ -538,7 +556,7 @@ pub fn render_fence_viewport(
         .remove(&fence_id);
     if want_toggle {
         toggle_collapse(fence_id, &spec, shared, &ctx, &mut out);
-        spec.collapsed = !spec.collapsed;
+        refresh_spec_after_toggle(fence_id, &mut spec, shared);
     }
 
     let my_hwnd = {
@@ -816,9 +834,20 @@ pub fn render_fence_viewport(
             && (cur_phys.height() - collapsed_phys_h).abs() <= 4
             && spec.rect.height() >= MIN_FENCE_HEIGHT
         {
-            // Settling timer expired before winit applied expanded InnerSize: re-assert expanded size instead of overwriting spec.rect.
+            // Settling timer expired before winit applied expanded InnerSize: re-assert expanded size and position instead of overwriting spec.rect.
             let target_w = (spec.rect.width().max(MIN_FENCE_WIDTH) as f32) / ppp;
             let target_h = (spec.rect.height().max(MIN_FENCE_HEIGHT) as f32) / ppp;
+            if (cur_phys.left - spec.rect.left).abs() > 2
+                || (cur_phys.top - spec.rect.top).abs() > 2
+            {
+                if my_hwnd != 0 {
+                    desklite_win32::move_window_no_z(my_hwnd, spec.rect.left, spec.rect.top);
+                }
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+                    spec.rect.left as f32 / ppp,
+                    spec.rect.top as f32 / ppp,
+                )));
+            }
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(target_w, target_h)));
             ctx.request_repaint();
         } else {
@@ -925,6 +954,9 @@ pub fn render_fence_viewport(
     };
     if let Some(dir) = resize_dir {
         ctx.set_cursor_icon(resize_cursor(dir));
+        if ctx.input(|i| i.pointer.primary_pressed()) && !desklite_win32::is_in_size_move() {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+        }
     }
 
     let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -1123,6 +1155,7 @@ pub fn render_fence_viewport(
                 .clicked()
                 {
                     toggle_collapse(fence_id, &spec, shared, &ctx, &mut out);
+                    refresh_spec_after_toggle(fence_id, &mut spec, shared);
                 }
 
                 if spec.locked
@@ -1285,6 +1318,7 @@ pub fn render_fence_viewport(
 
                         if title_resp.double_clicked() || pointer_dbl || quick_second_click {
                             toggle_collapse(fence_id, &spec, shared, &ctx, &mut out);
+                            refresh_spec_after_toggle(fence_id, &mut spec, shared);
                         } else if !spec.locked && title_resp.dragged_by(PointerButton::Primary) {
                             let press_origin = ctx.input(|i| {
                                 i.pointer
@@ -2315,6 +2349,49 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_bottom_edge_expand_clamps_into_monitor_work_area() {
+        let fence = FenceSpec {
+            id: 111,
+            name: "BottomEdge".to_string(),
+            kind: FenceKind::IconGrid,
+            rect: Rect::new(120, 1002, 440, 1362),
+            collapsed: true,
+            locked: false,
+            role: Some(FenceRole::DesktopBucket),
+            portal_dir: None,
+            backdrop_alpha: 115,
+            layout_override: None,
+            items: Vec::new(),
+        };
+        let shared = test_shared(vec![fence]);
+        let ctx = egui::Context::default();
+        {
+            let mut g = lock_unpoisoned(&shared);
+            g.pending_toggle_collapse.insert(111);
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::new(120.0, 1002.0),
+                Vec2::new(320.0, COLLAPSED_HEIGHT),
+            )),
+            focused: true,
+            ..Default::default()
+        };
+        let mut o = ctx.run_ui(raw, |ui| {
+            let _ = render_fence_viewport(ui, 111, &shared);
+        });
+        o.textures_delta.clear();
+
+        let expected = Rect::new(120, 680, 440, 1040);
+        let g = lock_unpoisoned(&shared);
+        assert!(!g.config.fences[0].collapsed);
+        assert_eq!(g.config.fences[0].rect, expected);
+        let snap_key = g.config.active_topology.as_ref().unwrap();
+        let snap_rect = g.config.snapshots[snap_key].fences[&111];
+        assert_eq!(snap_rect, expected);
+    }
+
+    #[test]
     fn drawer_collapse_anim_eases_and_preserves_targets() {
         assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-6);
         assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-6);
@@ -3162,15 +3239,17 @@ mod tests {
             .free_selected_paths
             .contains(r"c:\users\demo\desktop\alps.txt"));
 
-        // OpenSelected on nonexistent path writes toast and keeps selection/anchor.
+        // OpenSelected dispatches async Shell launch without blocking or clearing selection/anchor.
         let r_open = handle_free_desktop_event(
             desklite_win32::FreeDesktopEvent::Hotkey(
                 desklite_win32::FreeDesktopHotkey::OpenSelected,
             ),
             &shared,
         );
-        assert!(r_open.needs_snapshot_refresh);
-        assert!(lock_unpoisoned(&shared).free_toast.is_some());
+        assert!(!r_open.needs_snapshot_refresh);
+        assert!(lock_unpoisoned(&shared)
+            .free_selected_paths
+            .contains(r"c:\users\demo\desktop\alps.txt"));
         assert_eq!(
             lock_unpoisoned(&shared).free_selection_anchor.as_deref(),
             Some(r"c:\users\demo\desktop\alps.txt")

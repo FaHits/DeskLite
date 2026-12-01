@@ -4,19 +4,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use desklite_core::{
-    FenceItem, FenceKind, FenceRole, FenceSpec, MIN_FENCE_HEIGHT, MIN_FENCE_WIDTH,
-    normalize_path_key,
+    FenceItem, FenceKind, FenceRole, FenceSpec, MIN_FENCE_HEIGHT, MIN_FENCE_WIDTH, Rect,
+    clamp_rect_to_monitors, normalize_path_key,
 };
 use desklite_win32::{
     AsyncDragRequest, Win32Hotkey, all_bucket_fence_hwnds, allow_foreground_self,
-    clipboard_has_files, copy_text_to_clipboard, delete_files_permanently,
-    free_desktop_hwnd as win32_free_desktop_hwnd, is_ctrl_key_down, is_directly_on_desktop,
-    launch_as_admin, launch_item, paste_files_to_directory_detailed, read_clipboard_files,
-    rename_file_in_place, resolve_dropped_item, reveal_in_explorer, scan_portal_directory,
+    clipboard_has_files, copy_text_to_clipboard, delete_files_permanently, editable_rename_stem,
+    effective_rename_target, free_desktop_hwnd as win32_free_desktop_hwnd, is_ctrl_key_down,
+    is_directly_on_desktop, launch_as_admin, launch_item_async,
+    paste_files_to_directory_detailed, read_clipboard_files, rename_file_in_place,
+    resolve_dropped_item, reveal_in_explorer, scan_portal_directory,
     set_clipboard_files_for_window, set_file_drag_active, set_hwnd_locked, show_file_properties,
     start_file_drag_out_async, trash_files, user_desktop_dir,
 };
-use egui::{Key, Vec2, ViewportCommand};
+use egui::{Key, Pos2, Vec2, ViewportCommand};
 
 use crate::inspector::open_param_editor_for_fence;
 use crate::item_grid::ItemUiAction;
@@ -370,52 +371,69 @@ pub fn start_async_drag_from_paths(
     let is_desktop_resident = drag_paths
         .iter()
         .any(|p| is_directly_on_desktop(Path::new(p)));
-    let (bucket_hwnds, free_hwnd, notify_hwnd, notify_msg) = {
-        let mut guard = lock_unpoisoned(shared);
-        if guard.active_async_drag.is_some() {
-            return;
-        }
-        let mut hwnds = all_bucket_fence_hwnds();
-        if hwnds.is_empty() {
-            hwnds = guard.attached_hwnds.values().copied().collect();
-        }
-        let free_hwnd = if guard.free_desktop_hwnd != 0 {
-            guard.free_desktop_hwnd
-        } else {
-            win32_free_desktop_hwnd()
-        };
-        guard.dragging_from_fence = Some(DragSourceState {
-            fence_id: source_fence_id,
-            paths: drag_paths.clone(),
-            is_desktop_resident,
-            finished_at: None,
-        });
-        (
-            hwnds,
-            free_hwnd,
-            guard.drag_notify_hwnd,
-            guard.drag_notify_msg,
-        )
+    // Hold `guard` until `active_async_drag` is stored so a fast `WM_APP_DRAG_DONE`
+    // cannot overtake initialization and leave `active_async_drag` stuck as `Some(...)`.
+    let mut guard = lock_unpoisoned(shared);
+    if guard.active_async_drag.is_some() {
+        return;
+    }
+    let mut hwnds = all_bucket_fence_hwnds();
+    if hwnds.is_empty() {
+        hwnds = guard.attached_hwnds.values().copied().collect();
+    }
+    let free_hwnd = if guard.free_desktop_hwnd != 0 {
+        guard.free_desktop_hwnd
+    } else {
+        win32_free_desktop_hwnd()
     };
+    guard.dragging_from_fence = Some(DragSourceState {
+        fence_id: source_fence_id,
+        paths: drag_paths.clone(),
+        is_desktop_resident,
+        finished_at: None,
+    });
+    let notify_hwnd = guard.drag_notify_hwnd;
+    let notify_msg = guard.drag_notify_msg;
     set_file_drag_active(true);
     let rx = start_file_drag_out_async(
         AsyncDragRequest {
             source_fence_id,
             paths: drag_paths.clone(),
             is_desktop_resident,
-            bucket_hwnds,
+            bucket_hwnds: hwnds,
             free_desktop_hwnd: free_hwnd,
         },
         notify_hwnd,
         notify_msg,
     );
-    let mut guard = lock_unpoisoned(shared);
     guard.active_async_drag = Some(AsyncDragSession {
         source_fence_id,
         paths: drag_paths,
         is_desktop_resident,
         rx,
     });
+}
+
+fn launch_fence_item_async(
+    path: &str,
+    owner_hwnd: isize,
+    fence_id: i32,
+    shared: &Arc<Mutex<SharedFenceState>>,
+    ctx: &egui::Context,
+) {
+    let shared_cb = Arc::clone(shared);
+    let ctx_cb = ctx.clone();
+    launch_item_async(
+        path,
+        owner_hwnd,
+        Some(Box::new(move |err| {
+            let mut guard = lock_unpoisoned(&shared_cb);
+            guard
+                .toast_msg
+                .insert(fence_id, (format!("打开失败: {err}"), Instant::now()));
+            guard.request_repaint_fence(&ctx_cb, fence_id);
+        })),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -512,12 +530,7 @@ pub fn execute_item_action(
             }
         }
         ItemUiAction::Launch(path) => {
-            if let Err(e) = launch_item(&path) {
-                lock_unpoisoned(shared)
-                    .toast_msg
-                    .insert(fence_id, (format!("打开失败: {e}"), Instant::now()));
-                ctx.request_repaint();
-            }
+            launch_fence_item_async(&path, my_hwnd, fence_id, shared, ctx);
         }
         ItemUiAction::LaunchAsAdmin(path) => {
             if let Err(e) = launch_as_admin(&path) {
@@ -531,14 +544,8 @@ pub fn execute_item_action(
             let mut sorted: Vec<usize> = selected_set.iter().copied().collect();
             sorted.sort_unstable();
             for idx in sorted.into_iter().take(8) {
-                if let Some(it) = spec.items.get(idx)
-                    && let Err(e) = launch_item(&it.path)
-                {
-                    lock_unpoisoned(shared)
-                        .toast_msg
-                        .insert(fence_id, (format!("打开失败: {e}"), Instant::now()));
-                    ctx.request_repaint();
-                    break;
+                if let Some(it) = spec.items.get(idx) {
+                    launch_fence_item_async(&it.path, my_hwnd, fence_id, shared, ctx);
                 }
             }
         }
@@ -584,15 +591,17 @@ pub fn execute_item_action(
         }
         ItemUiAction::BeginRename(idx) => {
             if let Some(it) = spec.items.get(idx) {
-                let file_name = Path::new(&it.path)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| it.display_name.clone());
+                let stem = editable_rename_stem(Path::new(&it.path));
+                let initial = if stem.is_empty() {
+                    it.display_name.clone()
+                } else {
+                    stem
+                };
                 lock_unpoisoned(shared).item_rename_prompt = Some(ItemRenamePrompt {
                     fence_id,
                     item_idx: idx,
                     original_path: it.path.clone(),
-                    draft: file_name,
+                    draft: initial,
                     needs_focus: true,
                 });
             }
@@ -765,15 +774,16 @@ pub fn apply_fence_item_menu_command(
     let mut needs_immediate_save = false;
     match cmd {
         FenceItemMenuCommand::Open => {
+            let owner_hwnd = {
+                let guard = lock_unpoisoned(shared);
+                guard
+                    .attached_hwnds
+                    .get(&fence_id)
+                    .copied()
+                    .unwrap_or(guard.free_desktop_hwnd)
+            };
             for p in paths.iter().take(8) {
-                if let Err(e) = launch_item(p) {
-                    let mut guard = lock_unpoisoned(shared);
-                    guard
-                        .toast_msg
-                        .insert(fence_id, (format!("打开失败: {e}"), Instant::now()));
-                    guard.request_repaint_fence(ctx, fence_id);
-                    break;
-                }
+                launch_fence_item_async(p, owner_hwnd, fence_id, shared, ctx);
             }
         }
         FenceItemMenuCommand::OpenAsAdmin => {
@@ -844,15 +854,17 @@ pub fn apply_fence_item_menu_command(
                         .enumerate()
                         .find(|(_, it)| normalize_path_key(&it.path) == target_key)
                 {
-                    let file_name = Path::new(&it.path)
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| it.display_name.clone());
+                    let stem = editable_rename_stem(Path::new(&it.path));
+                    let initial = if stem.is_empty() {
+                        it.display_name.clone()
+                    } else {
+                        stem
+                    };
                     guard.item_rename_prompt = Some(ItemRenamePrompt {
                         fence_id,
                         item_idx: idx,
                         original_path: it.path.clone(),
-                        draft: file_name,
+                        draft: initial,
                         needs_focus: true,
                     });
                     guard.request_repaint_fence(ctx, fence_id);
@@ -1303,15 +1315,20 @@ pub fn commit_item_rename(
 ) {
     let old_p = Path::new(old_path);
     let trimmed = new_name.trim();
-    if trimmed.is_empty()
+    if trimmed.is_empty() {
+        lock_unpoisoned(shared).item_rename_prompt = None;
+        return;
+    }
+    let resolved = effective_rename_target(old_p, trimmed);
+    if resolved.is_empty()
         || old_p
             .file_name()
-            .is_some_and(|n| n == std::ffi::OsStr::new(trimmed))
+            .is_some_and(|n| n == std::ffi::OsStr::new(&resolved))
     {
         lock_unpoisoned(shared).item_rename_prompt = None;
         return;
     }
-    match rename_file_in_place(old_p, trimmed) {
+    match rename_file_in_place(old_p, &resolved) {
         Ok(mut updated) => {
             let new_path = updated.path.clone();
             let mut guard = lock_unpoisoned(shared);
@@ -1364,18 +1381,48 @@ pub fn toggle_collapse(
     let new_collapsed = !spec.collapsed;
     let ppp = ctx.pixels_per_point().max(0.5);
     let collapsed_phys_h = (COLLAPSED_HEIGHT * ppp).round() as i32;
-    let expanded_phys_h = spec.rect.height().max(MIN_FENCE_HEIGHT);
+
+    let mut guard = lock_unpoisoned(shared);
+    let my_hwnd = guard.attached_hwnds.get(&fence_id).copied().unwrap_or(0);
+    let live_outer = if my_hwnd != 0 {
+        desklite_win32::window_outer_rect(my_hwnd)
+    } else {
+        None
+    };
+
+    let base_w = spec.rect.width().max(MIN_FENCE_WIDTH);
+    let base_h = spec.rect.height().max(MIN_FENCE_HEIGHT);
+    let expanded_rect = if !new_collapsed {
+        let (base_l, base_t) = live_outer
+            .map(|(l, t, _, _)| (l, t))
+            .unwrap_or((spec.rect.left, spec.rect.top));
+        let candidate = Rect::new(base_l, base_t, base_l + base_w, base_t + base_h);
+        clamp_rect_to_monitors(candidate, guard.topology.monitors())
+            .map(|(r, _)| r)
+            .unwrap_or(candidate)
+    } else {
+        Rect::new(
+            spec.rect.left,
+            spec.rect.top,
+            spec.rect.left + base_w,
+            spec.rect.top + base_h,
+        )
+    };
+    let expanded_phys_h = expanded_rect.height().max(MIN_FENCE_HEIGHT);
     let to_phys_h = if new_collapsed {
         collapsed_phys_h
     } else {
         expanded_phys_h
     };
-    let target_w = (spec.rect.width().max(MIN_FENCE_WIDTH) as f32) / ppp;
+    let cur_w_phys = expanded_rect.width().max(MIN_FENCE_WIDTH);
+    let target_w = (cur_w_phys as f32) / ppp;
     let target_h = (to_phys_h as f32) / ppp;
+    let needs_move = !new_collapsed
+        && (expanded_rect != spec.rect
+            || live_outer.is_some_and(|(l, t, _, _)| {
+                l != expanded_rect.left || t != expanded_rect.top
+            }));
 
-    let mut guard = lock_unpoisoned(shared);
-    let my_hwnd = guard.attached_hwnds.get(&fence_id).copied().unwrap_or(0);
-    let cur_w_phys = spec.rect.width().max(MIN_FENCE_WIDTH);
     let (from_phys_h, existing_surface_h) =
         if let Some(prev_anim) = guard.collapse_anims.get(&fence_id) {
             let h = match prev_anim.phase {
@@ -1391,9 +1438,7 @@ pub fn toggle_collapse(
                 }
             };
             (h, prev_anim.surface_phys_h.max(h))
-        } else if my_hwnd != 0
-            && let Some((_, t, _, b)) = desklite_win32::window_outer_rect(my_hwnd)
-        {
+        } else if let Some((_, t, _, b)) = live_outer {
             let h = (b - t).max(collapsed_phys_h);
             (h, h)
         } else if spec.collapsed {
@@ -1409,17 +1454,30 @@ pub fn toggle_collapse(
             desklite_win32::set_window_clip_rect(my_hwnd, cur_w_phys, from_phys_h);
             desklite_win32::set_window_rect_no_z(
                 my_hwnd,
-                spec.rect.left,
-                spec.rect.top,
+                expanded_rect.left,
+                expanded_rect.top,
                 cur_w_phys,
                 surface_phys_h,
             );
+            if needs_move {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+                    expanded_rect.left as f32 / ppp,
+                    expanded_rect.top as f32 / ppp,
+                )));
+            }
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
                 target_w,
                 surface_phys_h as f32 / ppp,
             )));
             CollapseAnimPhase::WaitExpandSurface
         } else {
+            if needs_move {
+                desklite_win32::move_window_no_z(my_hwnd, expanded_rect.left, expanded_rect.top);
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+                    expanded_rect.left as f32 / ppp,
+                    expanded_rect.top as f32 / ppp,
+                )));
+            }
             desklite_win32::set_window_clip_rect(my_hwnd, cur_w_phys, from_phys_h);
             CollapseAnimPhase::Animating
         };
@@ -1436,6 +1494,12 @@ pub fn toggle_collapse(
             },
         );
     } else {
+        if needs_move {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+                expanded_rect.left as f32 / ppp,
+                expanded_rect.top as f32 / ppp,
+            )));
+        }
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(target_w, target_h)));
     }
     ctx.request_repaint();
@@ -1444,8 +1508,16 @@ pub fn toggle_collapse(
         .insert(fence_id, Instant::now() + Duration::from_millis(650));
     if let Some(f) = guard.config.fence_mut(fence_id) {
         f.collapsed = new_collapsed;
+        if !new_collapsed && expanded_rect != spec.rect {
+            f.rect = expanded_rect;
+        }
         guard.dirty_layout = true;
         out.needs_immediate_save = true;
+    }
+    if !new_collapsed && expanded_rect != spec.rect {
+        guard
+            .config
+            .update_active_snapshot_rect(fence_id, expanded_rect);
     }
 }
 
@@ -1654,18 +1726,20 @@ pub fn apply_collapsed_menu_command(
             open_param_editor_for_fence(fence_id, shared, ctx);
         }
         CollapsedMenuCommand::OpenPortalFolder => {
-            let dir = {
+            let (dir, owner_hwnd) = {
                 let guard = lock_unpoisoned(shared);
                 let desktop_dirs = &guard.desktop_dirs;
-                guard
+                let dir = guard
                     .config
                     .fences
                     .iter()
                     .find(|f| f.id == fence_id)
-                    .and_then(|f| f.external_portal_dir(desktop_dirs))
+                    .and_then(|f| f.external_portal_dir(desktop_dirs));
+                let hwnd = guard.attached_hwnds.get(&fence_id).copied().unwrap_or(0);
+                (dir, hwnd)
             };
             if let Some(dir) = dir {
-                let _ = launch_item(&dir);
+                launch_item_async(&dir, owner_hwnd, None);
             }
         }
         CollapsedMenuCommand::UnbindPortal => {

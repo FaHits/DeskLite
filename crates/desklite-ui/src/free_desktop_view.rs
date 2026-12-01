@@ -10,8 +10,9 @@ use desklite_core::{
 use desklite_win32::{
     FreeDesktopEvent, FreeDesktopHotkey, FreeDesktopNavKey, FreeDesktopSnapshot,
     clipboard_has_files, copy_text_to_clipboard, cursor_screen_pos, delete_files_permanently,
-    is_directly_on_desktop, launch_as_admin, launch_item, paste_files_to_directory_detailed,
-    read_clipboard_files, rename_file_in_place, resolve_dropped_item, reveal_in_explorer,
+    editable_rename_stem, effective_rename_target, is_directly_on_desktop, launch_as_admin,
+    launch_item_async, paste_files_to_directory_detailed, read_clipboard_files,
+    rename_file_in_place, resolve_dropped_item, reveal_in_explorer,
     set_clipboard_files_for_window, show_file_properties, trash_files, user_desktop_dir,
 };
 use egui::ViewportId;
@@ -336,15 +337,20 @@ fn commit_free_item_rename_core(
 ) -> bool {
     let old_p = Path::new(old_path);
     let trimmed = new_name.trim();
-    if trimmed.is_empty()
+    if trimmed.is_empty() {
+        lock_unpoisoned(shared).free_rename_prompt = None;
+        return false;
+    }
+    let resolved = effective_rename_target(old_p, trimmed);
+    if resolved.is_empty()
         || old_p
             .file_name()
-            .is_some_and(|n| n == std::ffi::OsStr::new(trimmed))
+            .is_some_and(|n| n == std::ffi::OsStr::new(&resolved))
     {
         lock_unpoisoned(shared).free_rename_prompt = None;
         return false;
     }
-    match rename_file_in_place(old_p, trimmed) {
+    match rename_file_in_place(old_p, &resolved) {
         Ok(updated) => {
             let new_path = updated.path.clone();
             let new_key = normalize_path_key(&new_path);
@@ -860,16 +866,18 @@ fn handle_free_desktop_hotkey(
             if let Some(first) = paths.first().cloned()
                 && let Some(rect) = free_icon_screen_rect(&guard, &first)
             {
-                let file_name = Path::new(&first)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| first.clone());
+                let stem = editable_rename_stem(Path::new(&first));
+                let initial = if stem.is_empty() {
+                    first.clone()
+                } else {
+                    stem
+                };
                 guard.free_rename_prompt = Some(FreeItemRenamePrompt {
                     original_path: first.clone(),
-                    draft: file_name.clone(),
+                    draft: initial.clone(),
                     needs_focus: true,
                 });
-                res.begin_rename = Some((first, file_name, rect));
+                res.begin_rename = Some((first, initial, rect));
                 res.needs_snapshot_refresh = true;
             }
         }
@@ -930,17 +938,24 @@ fn handle_free_desktop_hotkey(
             }
         }
         FreeDesktopHotkey::OpenSelected => {
-            let paths = {
+            let (free_hwnd, paths) = {
                 let guard = lock_unpoisoned(shared);
-                collect_ordered_free_selected_paths(&guard)
+                (
+                    guard.free_desktop_hwnd,
+                    collect_ordered_free_selected_paths(&guard),
+                )
             };
             for p in paths.into_iter().take(8) {
-                if let Err(e) = launch_item(&p) {
-                    lock_unpoisoned(shared).free_toast =
-                        Some((format!("打开失败: {e}"), Instant::now()));
-                    res.needs_snapshot_refresh = true;
-                    break;
-                }
+                let shared_cb = Arc::clone(shared);
+                launch_item_async(
+                    &p,
+                    free_hwnd,
+                    Some(Box::new(move |err| {
+                        let mut guard = lock_unpoisoned(&shared_cb);
+                        guard.free_toast = Some((format!("打开失败: {err}"), Instant::now()));
+                        guard.mark_free_desktop_dirty(None);
+                    })),
+                );
             }
         }
         FreeDesktopHotkey::Properties => {
@@ -1074,7 +1089,8 @@ pub fn apply_free_desktop_menu_command(
         }
         FreeDesktopMenuCommand::OpenDesktopFolder => {
             if let Some(dir) = user_desktop_dir() {
-                let _ = launch_item(&dir.to_string_lossy());
+                let free_hwnd = lock_unpoisoned(shared).free_desktop_hwnd;
+                launch_item_async(&dir.to_string_lossy(), free_hwnd, None);
             }
         }
         FreeDesktopMenuCommand::ExitApp => {
@@ -1096,12 +1112,19 @@ pub fn apply_free_icon_menu_command(
     let mut out = FenceUiOutput::default();
     match cmd {
         FreeIconMenuCommand::Open => {
+            let free_hwnd = lock_unpoisoned(shared).free_desktop_hwnd;
             for p in paths.iter().take(8) {
-                if let Err(e) = launch_item(p) {
-                    lock_unpoisoned(shared).free_toast =
-                        Some((format!("打开失败: {e}"), Instant::now()));
-                    break;
-                }
+                let shared_cb = Arc::clone(shared);
+                let ctx_cb = ctx.clone();
+                launch_item_async(
+                    p,
+                    free_hwnd,
+                    Some(Box::new(move |err| {
+                        let mut guard = lock_unpoisoned(&shared_cb);
+                        guard.free_toast = Some((format!("打开失败: {err}"), Instant::now()));
+                        guard.mark_free_desktop_dirty(Some(&ctx_cb));
+                    })),
+                );
             }
         }
         FreeIconMenuCommand::OpenAsAdmin => {
@@ -1144,14 +1167,16 @@ pub fn apply_free_icon_menu_command(
         }
         FreeIconMenuCommand::Rename => {
             if let Some(first) = paths.first() {
-                let file_name = Path::new(first)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| first.clone());
+                let stem = editable_rename_stem(Path::new(first));
+                let initial = if stem.is_empty() {
+                    first.clone()
+                } else {
+                    stem
+                };
                 let mut guard = lock_unpoisoned(shared);
                 guard.free_rename_prompt = Some(FreeItemRenamePrompt {
                     original_path: first.clone(),
-                    draft: file_name,
+                    draft: initial,
                     needs_focus: true,
                 });
                 guard.mark_free_desktop_dirty(Some(ctx));

@@ -2,34 +2,162 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use desklite_core::{FenceItem, ItemKind};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_SIMPLEPROGRESS,
     FOLDERID_Desktop, FOLDERID_PublicDesktop, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
-    IFileOpenDialog, KNOWN_FOLDER_FLAG, SEE_MASK_INVOKEIDLIST, SHCNE_UPDATEDIR, SHCNF_PATHW,
-    SHChangeNotify, SHELLEXECUTEINFOW, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
-    SHGFI_DISPLAYNAME, SHGetFileInfoW, SHGetKnownFolderPath, SIGDN_FILESYSPATH, ShellExecuteExW,
-    ShellExecuteW,
+    IFileOpenDialog, ILFree, KNOWN_FOLDER_FLAG, SEE_MASK_IDLIST, SEE_MASK_INVOKEIDLIST,
+    SEE_MASK_NOASYNC, SHCNE_UPDATEDIR, SHCNF_PATHW, SHChangeNotify, SHELLEXECUTEINFOW,
+    SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_DISPLAYNAME, SHGetFileInfoW,
+    SHGetKnownFolderPath, SHParseDisplayName, SIGDN_FILESYSPATH, ShellExecuteExW, ShellExecuteW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SW_SHOWNORMAL};
 use windows::core::{GUID, HSTRING, PCWSTR, w};
 
 use crate::{Win32Error, win_err};
 
-pub fn launch_item(path: &str) -> Result<(), Win32Error> {
-    let wpath = HSTRING::from(path);
-    let hinst = unsafe { ShellExecuteW(None, w!("open"), &wpath, None, None, SW_SHOWNORMAL) };
-    if (hinst.0 as isize) <= 32 {
+struct ComStaScope(bool);
+
+impl ComStaScope {
+    fn enter() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComStaScope {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct OwnedLaunchPidl(*mut ITEMIDLIST);
+
+impl Drop for OwnedLaunchPidl {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ILFree(Some(self.0)) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+fn is_cancelled_win_err(err: &windows::core::Error) -> bool {
+    err.code() == windows::core::HRESULT::from_win32(ERROR_CANCELLED.0)
+        || err.code().0 == ERROR_CANCELLED.0 as i32
+}
+
+fn owner_hwnd_from_raw(owner_hwnd: isize) -> HWND {
+    if owner_hwnd == 0 {
+        return HWND::default();
+    }
+    let hwnd = HWND(owner_hwnd as *mut _);
+    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        hwnd
+    } else {
+        HWND::default()
+    }
+}
+
+fn invoke_shell_execute_ex(
+    path: &str,
+    verb: Option<PCWSTR>,
+    owner_hwnd: isize,
+    ignore_post_shell_ui_error: bool,
+) -> Result<(), Win32Error> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
         return Err(Win32Error::Status {
-            op: "ShellExecuteW",
-            code: hinst.0 as usize as u32,
+            op: "launch_item(empty_path)",
+            code: 87,
         });
     }
-    Ok(())
+
+    let _com = ComStaScope::enter();
+    let hwnd = owner_hwnd_from_raw(owner_hwnd);
+    let lp_verb = verb.unwrap_or(PCWSTR::null());
+
+    let res = if trimmed.starts_with("::{") {
+        let wpath = HSTRING::from(trimmed);
+        let mut raw_pidl = std::ptr::null_mut();
+        unsafe { SHParseDisplayName(&wpath, None, &mut raw_pidl, 0, None) }
+            .map_err(|e| win_err("SHParseDisplayName", e))?;
+        if raw_pidl.is_null() {
+            return Err(Win32Error::Status {
+                op: "SHParseDisplayName(null)",
+                code: 2,
+            });
+        }
+        let pidl = OwnedLaunchPidl(raw_pidl);
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_IDLIST | SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC,
+            hwnd,
+            lpVerb: lp_verb,
+            lpIDList: pidl.0.cast(),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe { ShellExecuteExW(&mut sei) }
+    } else {
+        let wpath = HSTRING::from(trimmed);
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC,
+            hwnd,
+            lpVerb: lp_verb,
+            lpFile: PCWSTR(wpath.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe { ShellExecuteExW(&mut sei) }
+    };
+
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if is_cancelled_win_err(&err) => Ok(()),
+        Err(_) if ignore_post_shell_ui_error => Ok(()),
+        Err(err) => Err(win_err("ShellExecuteExW", err)),
+    }
+}
+
+/// Launches `path` via Windows Shell (`ShellExecuteExW` with `SEE_MASK_INVOKEIDLIST`),
+/// preserving native Explorer dialogs (e.g. broken `.lnk` resolution UI).
+pub fn launch_item_with_hwnd(path: &str, owner_hwnd: isize) -> Result<(), Win32Error> {
+    invoke_shell_execute_ex(path, None, owner_hwnd, false)
+}
+
+pub fn launch_item(path: &str) -> Result<(), Win32Error> {
+    launch_item_with_hwnd(path, 0)
+}
+
+/// Launches `path` on a dedicated background STA thread so Shell link tracking and native
+/// Windows dialogs (*Problem with Shortcut*, UAC, *Open With*) never stall the UI message loop.
+pub fn launch_item_async(
+    path: &str,
+    owner_hwnd: isize,
+    on_error: Option<Box<dyn FnOnce(String) + Send>>,
+) {
+    let owned_path = path.to_string();
+    let _ = std::thread::Builder::new()
+        .name("desklite-launch".to_string())
+        .spawn(move || {
+            if let Err(err) = invoke_shell_execute_ex(&owned_path, None, owner_hwnd, true)
+                && let Some(cb) = on_error
+            {
+                cb(err.to_string());
+            }
+        });
 }
 
 pub fn reveal_in_explorer(path: &str) -> Result<(), Win32Error> {
@@ -61,7 +189,7 @@ pub fn resolve_dropped_item(path: &Path, order: i32) -> FenceItem {
     };
 
     let display_name = query_shell_display_name(&raw_path).unwrap_or_else(|| {
-        if matches!(kind, ItemKind::Shortcut) {
+        if has_hidden_shortcut_extension(path) {
             path.file_stem()
                 .or_else(|| path.file_name())
                 .map(|s| s.to_string_lossy().into_owned())
@@ -406,16 +534,64 @@ pub fn migrate_vault_item_to_desktop(path: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn launch_as_admin(path: &str) -> Result<(), Win32Error> {
-    let wpath = HSTRING::from(path);
-    let hinst = unsafe { ShellExecuteW(None, w!("runas"), &wpath, None, None, SW_SHOWNORMAL) };
-    if (hinst.0 as isize) <= 32 {
-        return Err(Win32Error::Status {
-            op: "ShellExecuteW(runas)",
-            code: hinst.0 as usize as u32,
-        });
+const HIDDEN_SHORTCUT_EXTENSIONS: &[&str] = &["lnk", "url", "pif", "scf", "website"];
+
+/// Returns `true` when `path` carries a Windows shortcut extension (`NeverShowExt`)
+/// that Explorer hides in display labels and inline rename controls.
+pub fn has_hidden_shortcut_extension(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        HIDDEN_SHORTCUT_EXTENSIONS
+            .iter()
+            .any(|hidden| ext.eq_ignore_ascii_case(hidden))
+    })
+}
+
+/// Returns the initial text shown in an inline rename editor: the stem without `.lnk`/`.url`
+/// for shortcuts, or the full file name for normal files/folders.
+pub fn editable_rename_stem(path: &Path) -> String {
+    if has_hidden_shortcut_extension(path)
+        && let Some(stem) = path.file_stem()
+    {
+        return stem.to_string_lossy().into_owned();
     }
-    Ok(())
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn is_invalid_windows_filename(name: &str) -> bool {
+    name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.ends_with('.')
+        || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+}
+
+/// Computes the target filename on disk when renaming `old_path` to `input`, preserving
+/// hidden shortcut extensions (`.lnk`, `.url`, etc.) unless already present case-insensitively.
+pub fn effective_rename_target(old_path: &Path, input: &str) -> String {
+    let trimmed = input.trim();
+    if is_invalid_windows_filename(trimmed) {
+        return trimmed.to_string();
+    }
+    if has_hidden_shortcut_extension(old_path)
+        && let Some(orig_ext) = old_path.extension().and_then(|e| e.to_str())
+    {
+        let dot_ext = format!(".{orig_ext}");
+        if trimmed.len() > dot_ext.len()
+            && trimmed
+                .get(trimmed.len() - dot_ext.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(&dot_ext))
+        {
+            return trimmed.to_string();
+        }
+        return format!("{trimmed}{dot_ext}");
+    }
+    trimmed.to_string()
+}
+
+pub fn launch_as_admin(path: &str) -> Result<(), Win32Error> {
+    invoke_shell_execute_ex(path, Some(w!("runas")), 0, false)
 }
 
 pub fn show_file_properties(path: &str) -> Result<(), Win32Error> {
@@ -432,13 +608,8 @@ pub fn show_file_properties(path: &str) -> Result<(), Win32Error> {
 }
 
 pub fn rename_file_in_place(old_path: &Path, new_name: &str) -> Result<FenceItem, Win32Error> {
-    let trimmed = new_name.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.ends_with('.')
-        || trimmed.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
-    {
+    let resolved = effective_rename_target(old_path, new_name);
+    if is_invalid_windows_filename(&resolved) {
         return Err(Win32Error::Status {
             op: "rename_file_in_place(invalid_name)",
             code: 87,
@@ -448,7 +619,7 @@ pub fn rename_file_in_place(old_path: &Path, new_name: &str) -> Result<FenceItem
         op: "rename_file_in_place(no_parent)",
         code: 2,
     })?;
-    let new_path = parent.join(trimmed);
+    let new_path = parent.join(&resolved);
     let same_ci = old_path
         .to_string_lossy()
         .eq_ignore_ascii_case(&new_path.to_string_lossy());
@@ -666,5 +837,76 @@ mod tests {
             let nested = desktop.join("sub").join("sample_test_item.txt");
             assert!(!is_directly_on_desktop(&nested));
         }
+    }
+
+    #[test]
+    fn hidden_shortcut_extension_helpers_preserve_lnk_and_url() {
+        assert!(has_hidden_shortcut_extension(Path::new(r"C:\Desktop\AniCh.lnk")));
+        assert!(has_hidden_shortcut_extension(Path::new(r"C:\Desktop\Site.URL")));
+        assert!(!has_hidden_shortcut_extension(Path::new(r"C:\Desktop\notes.txt")));
+        assert!(!has_hidden_shortcut_extension(Path::new(r"C:\Desktop\.lnk")));
+
+        assert_eq!(editable_rename_stem(Path::new(r"C:\Desktop\AniCh.lnk")), "AniCh");
+        assert_eq!(editable_rename_stem(Path::new(r"C:\Desktop\v1.0.lnk")), "v1.0");
+        assert_eq!(editable_rename_stem(Path::new(r"C:\Desktop\Site.url")), "Site");
+        assert_eq!(editable_rename_stem(Path::new(r"C:\Desktop\notes.txt")), "notes.txt");
+        assert_eq!(editable_rename_stem(Path::new(r"C:\Desktop\.gitignore")), ".gitignore");
+
+        assert_eq!(
+            effective_rename_target(Path::new(r"C:\Desktop\AniCh.lnk"), "Ani"),
+            "Ani.lnk"
+        );
+        assert_eq!(
+            effective_rename_target(Path::new(r"C:\Desktop\AniCh.LNK"), "Ani.lnk"),
+            "Ani.lnk"
+        );
+        assert_eq!(
+            effective_rename_target(Path::new(r"C:\Desktop\v1.0.lnk"), "v2.0"),
+            "v2.0.lnk"
+        );
+        assert_eq!(
+            effective_rename_target(Path::new(r"C:\Desktop\Site.url"), "Home"),
+            "Home.url"
+        );
+        assert_eq!(
+            effective_rename_target(Path::new(r"C:\Desktop\notes.txt"), "notes.md"),
+            "notes.md"
+        );
+        assert_eq!(
+            effective_rename_target(Path::new(r"C:\Desktop\AniCh.lnk"), ".."),
+            ".."
+        );
+    }
+
+    #[test]
+    fn rename_file_in_place_preserves_shortcut_extensions_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "desklite_rename_shortcut_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lnk = dir.join("AniCh.lnk");
+        std::fs::write(&lnk, b"stub").unwrap();
+
+        let renamed = rename_file_in_place(&lnk, "Ani").unwrap();
+        assert_eq!(Path::new(&renamed.path), dir.join("Ani.lnk"));
+        assert!(dir.join("Ani.lnk").exists());
+        assert!(!dir.join("Ani").exists());
+
+        let multidot = rename_file_in_place(Path::new(&renamed.path), "v2.0").unwrap();
+        assert_eq!(Path::new(&multidot.path), dir.join("v2.0.lnk"));
+        assert!(dir.join("v2.0.lnk").exists());
+
+        // Undo passes full original filename ("AniCh.lnk"): must not double-append .lnk.
+        let undone = rename_file_in_place(Path::new(&multidot.path), "AniCh.lnk").unwrap();
+        assert_eq!(Path::new(&undone.path), dir.join("AniCh.lnk"));
+        assert!(dir.join("AniCh.lnk").exists());
+
+        // Invalid input like ".." must fail rather than becoming "...lnk".
+        assert!(rename_file_in_place(Path::new(&undone.path), "..").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

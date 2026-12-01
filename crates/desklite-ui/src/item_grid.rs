@@ -1,10 +1,11 @@
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use desklite_core::{FenceItem, normalize_path_key};
 use desklite_win32::{
-    copy_text_to_clipboard, cursor_screen_pos, focus_window_now, is_ctrl_key_down,
-    read_clipboard_text,
+    copy_text_to_clipboard, cursor_screen_pos, focus_window_now, has_hidden_shortcut_extension,
+    is_ctrl_key_down, read_clipboard_text,
 };
 use egui::{
     Align, Color32, CornerRadius, Key, PointerButton, Pos2, Sense, Stroke, TextureHandle, Ui,
@@ -569,7 +570,11 @@ pub fn handle_rename_text_edit(
     let out_te = area_resp.inner;
     if rp.needs_focus {
         out_te.request_focus();
-        let stem_len = file_stem_char_len(&rp.draft);
+        let stem_len = if has_hidden_shortcut_extension(Path::new(&rp.original_path)) {
+            rp.draft.chars().count()
+        } else {
+            file_stem_char_len(&rp.draft)
+        };
         if let Some(mut state) = egui::TextEdit::load_state(ctx, out_te.id) {
             state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
                 egui::text::CCursor::new(0),

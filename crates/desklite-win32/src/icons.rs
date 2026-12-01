@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -8,7 +9,8 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::UI::Controls::IImageList;
 use windows::Win32::UI::Shell::{
@@ -28,6 +30,8 @@ pub struct DecodedIcon {
     pub pbgra: Vec<u8>,
 }
 
+static ICON_SHELL_LOCK: Mutex<()> = Mutex::new(());
+
 thread_local! {
     static TLS_WIC: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
     static TLS_COM_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -40,6 +44,20 @@ fn ensure_thread_com_init() {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
             init.set(true);
+        }
+    });
+}
+
+/// Releases thread-local WIC interfaces and uninitializes COM on worker threads before exit.
+pub fn uninit_thread_com() {
+    TLS_WIC.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    TLS_COM_INIT.with(|init| {
+        if init.replace(false) {
+            unsafe {
+                CoUninitialize();
+            }
         }
     });
 }
@@ -227,6 +245,7 @@ fn has_pixels_outside_top_left(icon: &DecodedIcon, threshold: u32) -> bool {
 fn load_sys_image_list_icon(path: &str, list_id: i32) -> Option<HICON> {
     let wpath = HSTRING::from(path);
     let mut sfi = SHFILEINFOW::default();
+    let _shell_guard = ICON_SHELL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let res = SHGetFileInfoW(
             &wpath,
@@ -292,6 +311,7 @@ fn normalize_cache_key(path: &str) -> String {
 }
 
 fn load_hicon_for_path(path: &str) -> Option<HICON> {
+    let _shell_guard = ICON_SHELL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         if path.starts_with("::{") {
             let wpath = HSTRING::from(path);

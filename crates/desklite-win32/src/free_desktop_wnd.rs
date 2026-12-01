@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::Path;
 use std::ptr::{null_mut, slice_from_raw_parts};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,10 +39,11 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
-    CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, EndPaint, FF_DONTCARE, GetMonitorInfoW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    SelectObject, SetBkColor, SetTextColor,
+    CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FF_DONTCARE, FillRect, GetMonitorInfoW,
+    HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject,
+    SetBkColor, SetTextColor, SetWindowRgn,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -60,25 +62,29 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, ES_AUTOHSCROLL, ES_CENTER, GWLP_USERDATA, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, HTCLIENT, IDC_ARROW,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    DispatchMessageW, ES_AUTOHSCROLL, ES_CENTER, GWLP_USERDATA, GetClientRect, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, HTCLIENT,
+    IDC_ARROW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
+    WM_SETFOCUS, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, w};
 
 use crate::icons::{DecodedIcon, IconCache};
-use crate::window_attach::attach_free_desktop_canvas;
+use crate::shell_ops::{editable_rename_stem, has_hidden_shortcut_extension};
+use crate::window_attach::{attach_free_desktop_canvas, set_rename_popup_hwnd};
 use crate::{Win32Error, win_err};
 
 const FREE_DESKTOP_CLASS_NAME: windows::core::PCWSTR = w!("DeskLiteFreeDesktopWnd");
 const FREE_DESKTOP_WINDOW_TITLE: windows::core::PCWSTR = w!("DeskLite_FreeDesktop");
+const FREE_RENAME_POPUP_CLASS_NAME: windows::core::PCWSTR = w!("DeskLiteFreeRenamePopupWnd");
+const FREE_RENAME_POPUP_TITLE: windows::core::PCWSTR = w!("DeskLite_FreeRenamePopup");
 
 const WM_APP_SYNC_STATE: u32 = WM_APP + 0x201;
 const WM_APP_BEGIN_RENAME: u32 = WM_APP + 0x202;
@@ -227,12 +233,14 @@ struct PendingCommands {
 }
 
 type FastMenuTargetSlot = Arc<Mutex<Option<(isize, u32, Arc<Mutex<Option<FreeDesktopEvent>>>)>>>;
+type FastDragTargetSlot = Arc<Mutex<Option<(isize, u32, Arc<Mutex<Option<FreeDesktopEvent>>>)>>>;
 
 struct ControllerInner {
     hwnd: Arc<AtomicIsize>,
     pending: Arc<Mutex<PendingCommands>>,
     sync_queued: Arc<AtomicBool>,
     fast_menu_target: FastMenuTargetSlot,
+    fast_drag_target: FastDragTargetSlot,
     shutdown_requested: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -296,10 +304,12 @@ impl FreeDesktopController {
         let pending = Arc::new(Mutex::new(PendingCommands::default()));
         let sync_queued = Arc::new(AtomicBool::new(false));
         let fast_menu_target: FastMenuTargetSlot = Arc::new(Mutex::new(None));
+        let fast_drag_target: FastDragTargetSlot = Arc::new(Mutex::new(None));
         let hwnd_slot = Arc::new(AtomicIsize::new(0));
         let thread_pending = Arc::clone(&pending);
         let thread_sync_queued = Arc::clone(&sync_queued);
         let thread_fast_menu_target = Arc::clone(&fast_menu_target);
+        let thread_fast_drag_target = Arc::clone(&fast_drag_target);
         let thread_hwnd_slot = Arc::clone(&hwnd_slot);
 
         let handle = thread::Builder::new()
@@ -312,6 +322,7 @@ impl FreeDesktopController {
                     thread_pending,
                     thread_sync_queued,
                     thread_fast_menu_target,
+                    thread_fast_drag_target,
                     thread_hwnd_slot,
                     ready_tx,
                 );
@@ -342,6 +353,7 @@ impl FreeDesktopController {
             pending,
             sync_queued,
             fast_menu_target,
+            fast_drag_target,
             shutdown_requested: AtomicBool::new(false),
             thread: Mutex::new(Some(handle)),
         });
@@ -357,6 +369,18 @@ impl FreeDesktopController {
         slot: Arc<Mutex<Option<FreeDesktopEvent>>>,
     ) {
         *lock_unpoisoned(&self.inner.fast_menu_target) = Some((hwnd, msg, slot));
+    }
+
+    /// Configures a direct helper target for `FreeDesktop` icon drags so `StartDragIcons` wakes
+    /// the helper window immediately without waiting on the hidden `egui` root viewport.
+    pub fn set_fast_drag_target(
+        &self,
+        notify_hwnd: isize,
+        notify_msg: u32,
+        event_slot: Arc<Mutex<Option<FreeDesktopEvent>>>,
+    ) {
+        *lock_unpoisoned(&self.inner.fast_drag_target) =
+            Some((notify_hwnd, notify_msg, event_slot));
     }
 
     /// Returns the native `HWND` handle of the `FreeDesktop` layered window (`0` after destroy).
@@ -381,11 +405,18 @@ impl FreeDesktopController {
         if self.inner.shutdown_requested.load(Ordering::Acquire) {
             return;
         }
+        let path_obj = Path::new(&path);
+        let initial_name = if has_hidden_shortcut_extension(path_obj) {
+            let stem = editable_rename_stem(path_obj);
+            if stem.is_empty() { current_name } else { stem }
+        } else {
+            current_name
+        };
         {
             let mut guard = lock_unpoisoned(&self.inner.pending);
             guard.rename = Some(PendingRename {
                 path,
-                current_name,
+                current_name: initial_name,
                 item_screen_rect,
             });
         }
@@ -1113,10 +1144,16 @@ fn draw_icon_cell(
             font_size,
         )
     });
-    let text_h = fitted
-        .as_ref()
-        .map(|(_, h)| *h)
-        .unwrap_or_else(|| (font_size * 1.35).round());
+    let text_h = if hide_label {
+        // Reserve the same two-line label height used by `compute_rename_edit_client_rect_for_dpi`
+        // so hiding the painted label during inline rename does not shift the icon downward.
+        (font_size * 2.55).round()
+    } else {
+        fitted
+            .as_ref()
+            .map(|(_, h)| *h)
+            .unwrap_or_else(|| (font_size * 1.35).round())
+    };
 
     let content_h = icon_dim + gap + text_h;
     let top_y = (ly + (ch - content_h) * 0.5).round().max(ly + 4.0);
@@ -1362,10 +1399,18 @@ enum MouseDragState {
 }
 
 struct InlineRenameState {
+    popup_hwnd: HWND,
     edit_hwnd: HWND,
     font: HFONT,
     old_path: String,
+    initial_text: String,
     client_rect: Rect,
+}
+
+impl InlineRenameState {
+    fn matches_hwnd(&self, hwnd: HWND) -> bool {
+        !hwnd.0.is_null() && (hwnd == self.edit_hwnd || hwnd == self.popup_hwnd)
+    }
 }
 
 struct WindowState {
@@ -1377,6 +1422,7 @@ struct WindowState {
     pending: Arc<Mutex<PendingCommands>>,
     sync_queued: Arc<AtomicBool>,
     fast_menu_target: FastMenuTargetSlot,
+    fast_drag_target: FastDragTargetSlot,
     snapshot: FreeDesktopSnapshot,
     renderer: DesktopRenderer,
     drag_state: MouseDragState,
@@ -1405,6 +1451,17 @@ impl WindowState {
             event,
             FreeDesktopEvent::ContextMenuBlank { .. } | FreeDesktopEvent::ContextMenuIcon { .. }
         ) && let Some((target_hwnd, target_msg, ref slot)) = *lock_unpoisoned(&self.fast_menu_target)
+            && target_hwnd != 0
+            && target_msg != 0
+        {
+            *lock_unpoisoned(slot) = Some(event);
+            let target = HWND(target_hwnd as *mut c_void);
+            let _ = unsafe { PostMessageW(Some(target), target_msg, WPARAM(0), LPARAM(0)) };
+            return;
+        }
+        if matches!(event, FreeDesktopEvent::StartDragIcons { .. })
+            && let Some((target_hwnd, target_msg, ref slot)) =
+                *lock_unpoisoned(&self.fast_drag_target)
             && target_hwnd != 0
             && target_msg != 0
         {
@@ -1499,13 +1556,53 @@ impl WindowState {
         self.destroy_inline_rename_silently();
 
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32;
+        let bounds = normalized_bounds(self.snapshot.virtual_bounds);
         let client_rect = compute_rename_edit_client_rect_for_dpi(
             req.item_screen_rect,
             self.snapshot.virtual_bounds,
             dpi,
         );
+        let edit_w = client_rect.width().max(64);
+        let edit_h = client_rect.height().max(22);
+        let popup_x = bounds.left + client_rect.left - 3;
+        let popup_y = bounds.top + client_rect.top - 2;
+        let popup_w = edit_w + 6;
+        let popup_h = edit_h + 4;
+
         let hinstance = unsafe { GetModuleHandleW(None) }.ok();
-        let text_w = HSTRING::from(req.current_name.as_str());
+        let (initial_text, stem_len) =
+            resolve_rename_initial_text_and_sel(Path::new(&req.path), &req.current_name);
+        let text_w = HSTRING::from(initial_text.as_str());
+
+        // Host the Win32 EDIT inside an owned non-layered WS_POPUP window because a standard GDI
+        // child HWND on a ULW_ALPHA layered parent (`DeskLite_FreeDesktop`) renders as an empty
+        // black rectangle under DWM composition.
+        let Ok(popup_hwnd) = (unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                FREE_RENAME_POPUP_CLASS_NAME,
+                FREE_RENAME_POPUP_TITLE,
+                WS_POPUP | WS_CLIPCHILDREN,
+                popup_x,
+                popup_y,
+                popup_w,
+                popup_h,
+                Some(self.hwnd),
+                None,
+                hinstance.map(Into::into),
+                Some((self as *mut WindowState).cast()),
+            )
+        }) else {
+            self.emit(FreeDesktopEvent::RenameCancelled);
+            return;
+        };
+
+        unsafe {
+            let rgn = CreateRoundRectRgn(0, 0, popup_w + 1, popup_h + 1, 10, 10);
+            if !rgn.is_invalid() && SetWindowRgn(popup_hwnd, Some(rgn), false) == 0 {
+                let _ = DeleteObject(HGDIOBJ(rgn.0));
+            }
+        }
 
         let Ok(edit_hwnd) = (unsafe {
             CreateWindowExW(
@@ -1517,16 +1614,19 @@ impl WindowState {
                     | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
                         (ES_AUTOHSCROLL | ES_CENTER) as u32,
                     ),
-                client_rect.left,
-                client_rect.top,
-                client_rect.width().max(64),
-                client_rect.height().max(22),
-                Some(self.hwnd),
+                3,
+                2,
+                edit_w,
+                edit_h,
+                Some(popup_hwnd),
                 Some(HMENU(RENAME_EDIT_CTRL_ID as *mut c_void)),
                 hinstance.map(Into::into),
                 None,
             )
         }) else {
+            unsafe {
+                let _ = DestroyWindow(popup_hwnd);
+            }
             self.emit(FreeDesktopEvent::RenameCancelled);
             return;
         };
@@ -1594,6 +1694,7 @@ impl WindowState {
         if !subclassed.as_bool() {
             unsafe {
                 let _ = DestroyWindow(edit_hwnd);
+                let _ = DestroyWindow(popup_hwnd);
                 if !font.is_invalid() {
                     let _ = DeleteObject(HGDIOBJ(font.0));
                 }
@@ -1602,18 +1703,21 @@ impl WindowState {
             return;
         }
 
+        set_rename_popup_hwnd(popup_hwnd.0 as isize);
         self.inline_rename = Some(InlineRenameState {
+            popup_hwnd,
             edit_hwnd,
             font,
             old_path: req.path,
+            initial_text,
             client_rect,
         });
-        // Repaint so underlying icon label hides immediately and rounded dark container appears.
+        // Repaint so underlying icon label hides immediately and icon alignment matches the popup.
         self.repaint();
 
-        let stem_len = rename_stem_utf16_len(&req.current_name);
         unsafe {
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = ShowWindow(popup_hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(popup_hwnd);
             let _ = SetFocus(Some(edit_hwnd));
             let _ = SendMessageW(
                 edit_hwnd,
@@ -1632,7 +1736,7 @@ impl WindowState {
         let event = if commit {
             let text = read_edit_text(rename.edit_hwnd);
             let trimmed = text.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed == rename.initial_text {
                 FreeDesktopEvent::RenameCancelled
             } else {
                 FreeDesktopEvent::RenameCommitted {
@@ -1644,9 +1748,11 @@ impl WindowState {
             FreeDesktopEvent::RenameCancelled
         };
 
+        let popup_hwnd = rename.popup_hwnd;
         cleanup_rename_controls(&rename);
         unsafe {
-            if GetForegroundWindow() == self.hwnd {
+            let fg = GetForegroundWindow();
+            if fg == self.hwnd || fg == popup_hwnd {
                 let _ = SetFocus(Some(self.hwnd));
             }
         }
@@ -1656,18 +1762,23 @@ impl WindowState {
 
     fn destroy_inline_rename_silently(&mut self) {
         if let Some(rename) = self.inline_rename.take() {
+            let popup_hwnd = rename.popup_hwnd;
             cleanup_rename_controls(&rename);
             unsafe {
-                if GetForegroundWindow() == self.hwnd {
+                let fg = GetForegroundWindow();
+                if fg == self.hwnd || fg == popup_hwnd {
                     let _ = SetFocus(Some(self.hwnd));
                 }
             }
             self.repaint();
+        } else {
+            set_rename_popup_hwnd(0);
         }
     }
 }
 
 fn cleanup_rename_controls(rename: &InlineRenameState) {
+    set_rename_popup_hwnd(0);
     unsafe {
         let _ = RemoveWindowSubclass(
             rename.edit_hwnd,
@@ -1675,6 +1786,7 @@ fn cleanup_rename_controls(rename: &InlineRenameState) {
             RENAME_EDIT_SUBCLASS_ID,
         );
         let _ = DestroyWindow(rename.edit_hwnd);
+        let _ = DestroyWindow(rename.popup_hwnd);
         if !rename.font.is_invalid() {
             let _ = DeleteObject(HGDIOBJ(rename.font.0));
         }
@@ -1702,6 +1814,7 @@ fn run_window_thread(
     pending: Arc<Mutex<PendingCommands>>,
     sync_queued: Arc<AtomicBool>,
     fast_menu_target: FastMenuTargetSlot,
+    fast_drag_target: FastDragTargetSlot,
     hwnd_slot: Arc<AtomicIsize>,
     ready_tx: std::sync::mpsc::SyncSender<Result<isize, Win32Error>>,
 ) {
@@ -1730,8 +1843,17 @@ fn run_window_thread(
         lpszClassName: FREE_DESKTOP_CLASS_NAME,
         ..Default::default()
     };
+    let popup_wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(rename_popup_wnd_proc),
+        hInstance: hinstance.map(Into::into).unwrap_or_default(),
+        hCursor: default_cursor,
+        lpszClassName: FREE_RENAME_POPUP_CLASS_NAME,
+        ..Default::default()
+    };
     unsafe {
         let _ = RegisterClassExW(&wc);
+        let _ = RegisterClassExW(&popup_wc);
     }
 
     let rename_bg_brush = unsafe { CreateSolidBrush(COLORREF(0x002C_221C)) };
@@ -1744,6 +1866,7 @@ fn run_window_thread(
         pending,
         sync_queued,
         fast_menu_target,
+        fast_drag_target,
         snapshot: FreeDesktopSnapshot::default(),
         renderer,
         drag_state: MouseDragState::None,
@@ -1821,6 +1944,97 @@ fn run_window_thread(
     }
 }
 
+unsafe extern "system" fn rename_popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
+        return LRESULT(0);
+    }
+
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let state = unsafe { &mut *ptr };
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rc = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+            if !state.rename_bg_brush.is_invalid() {
+                unsafe {
+                    let _ = FillRect(hdc, &rc, state.rename_bg_brush);
+                    let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FF_B978));
+                    if !pen.is_invalid() {
+                        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                        let old_brush = SelectObject(hdc, HGDIOBJ(state.rename_bg_brush.0));
+                        let _ = RoundRect(hdc, 0, 0, w, h, 9, 9);
+                        let _ = SelectObject(hdc, old_brush);
+                        let _ = SelectObject(hdc, old_pen);
+                        let _ = DeleteObject(HGDIOBJ(pen.0));
+                    }
+                }
+            }
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            if !state.rename_bg_brush.is_invalid() {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                unsafe {
+                    let _ = SetTextColor(hdc, COLORREF(0x00FF_F7F4));
+                    let _ = SetBkColor(hdc, COLORREF(0x002C_221C));
+                }
+                return LRESULT(state.rename_bg_brush.0 as isize);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SETFOCUS | WM_LBUTTONDOWN => {
+            if let Some(rename) = &state.inline_rename
+                && rename.popup_hwnd == hwnd
+            {
+                unsafe {
+                    let _ = SetFocus(Some(rename.edit_hwnd));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if state
+                .inline_rename
+                .as_ref()
+                .is_some_and(|r| r.popup_hwnd == hwnd)
+            {
+                let _ = unsafe {
+                    PostMessageW(Some(state.hwnd), WM_APP_CLOSE_RENAME, WPARAM(0), LPARAM(0))
+                };
+            }
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
 unsafe extern "system" fn rename_edit_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -1859,14 +2073,21 @@ unsafe extern "system" fn rename_edit_subclass_proc(
         }
         WM_KILLFOCUS => {
             let state = unsafe { &mut *state_ptr };
-            if state
+            let gaining = HWND(wparam.0 as *mut c_void);
+            let staying_in_popup = state
                 .inline_rename
                 .as_ref()
-                .is_some_and(|r| r.edit_hwnd == hwnd)
+                .is_some_and(|r| r.matches_hwnd(gaining));
+            if !staying_in_popup
+                && state
+                    .inline_rename
+                    .as_ref()
+                    .is_some_and(|r| r.edit_hwnd == hwnd)
             {
                 // Defer teardown via PostMessageW so DefSubclassProc finishes focus transition cleanly.
+                // Focus loss commits non-empty changed text (matching Explorer); Esc/empty cancels.
                 let _ = unsafe {
-                    PostMessageW(Some(state.hwnd), WM_APP_CLOSE_RENAME, WPARAM(0), LPARAM(0))
+                    PostMessageW(Some(state.hwnd), WM_APP_CLOSE_RENAME, WPARAM(1), LPARAM(0))
                 };
             }
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
@@ -1928,7 +2149,7 @@ unsafe extern "system" fn free_desktop_wnd_proc(
             LRESULT(0)
         }
         WM_APP_CLOSE_RENAME => {
-            state.finish_inline_rename(false);
+            state.finish_inline_rename(wparam.0 != 0);
             LRESULT(0)
         }
         WM_APP_SHUTDOWN => {
@@ -2034,12 +2255,12 @@ unsafe extern "system" fn free_desktop_wnd_proc(
             let activation_state = (wparam.0 & 0xFFFF) as u16;
             if activation_state == 0 {
                 let activating = HWND(lparam.0 as *mut c_void);
-                let is_child_edit = state
+                let is_rename_hwnd = state
                     .inline_rename
                     .as_ref()
-                    .is_some_and(|r| r.edit_hwnd == activating);
-                if !is_child_edit {
-                    state.finish_inline_rename(false);
+                    .is_some_and(|r| r.matches_hwnd(activating));
+                if !is_rename_hwnd {
+                    state.finish_inline_rename(true);
                     state.emit(FreeDesktopEvent::FocusLost);
                 }
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -2074,11 +2295,11 @@ unsafe extern "system" fn free_desktop_wnd_proc(
         }
         WM_KILLFOCUS => {
             let gaining = HWND(wparam.0 as *mut c_void);
-            let is_child_edit = state
+            let is_rename_hwnd = state
                 .inline_rename
                 .as_ref()
-                .is_some_and(|r| r.edit_hwnd == gaining);
-            if !is_child_edit {
+                .is_some_and(|r| r.matches_hwnd(gaining));
+            if !is_rename_hwnd {
                 state.emit(FreeDesktopEvent::FocusLost);
             }
             LRESULT(0)
@@ -2185,7 +2406,7 @@ fn decode_free_desktop_hotkey(wparam: WPARAM, lparam: LPARAM) -> Option<FreeDesk
 }
 
 fn handle_lbutton_down(state: &mut WindowState, wparam: WPARAM, lparam: LPARAM) {
-    state.finish_inline_rename(false);
+    state.finish_inline_rename(true);
     state.suppress_next_lbutton_up = false;
     ensure_window_foreground_and_focus(state.hwnd);
 
@@ -2500,6 +2721,26 @@ fn rename_stem_utf16_len(name: &str) -> usize {
     stem.encode_utf16().count()
 }
 
+fn resolve_rename_initial_text_and_sel(path: &Path, current_name: &str) -> (String, usize) {
+    if has_hidden_shortcut_extension(path) {
+        let stem = editable_rename_stem(path);
+        let text = if stem.is_empty() {
+            current_name.to_string()
+        } else {
+            stem
+        };
+        let sel_len = text.encode_utf16().count();
+        return (text, sel_len);
+    }
+    let text = if current_name.is_empty() {
+        editable_rename_stem(path)
+    } else {
+        current_name.to_string()
+    };
+    let sel_len = rename_stem_utf16_len(&text);
+    (text, sel_len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2555,6 +2796,19 @@ mod tests {
         assert_eq!(rename_stem_utf16_len("notes.txt"), 5);
         assert_eq!(rename_stem_utf16_len(".gitignore"), 10);
         assert_eq!(rename_stem_utf16_len("文档.docx"), 2);
+
+        assert_eq!(
+            resolve_rename_initial_text_and_sel(Path::new(r"C:\Desktop\My.App.lnk"), "My.App"),
+            ("My.App".to_string(), 6)
+        );
+        assert_eq!(
+            resolve_rename_initial_text_and_sel(Path::new(r"C:\Desktop\Docs.URL"), "Docs.URL"),
+            ("Docs".to_string(), 4)
+        );
+        assert_eq!(
+            resolve_rename_initial_text_and_sel(Path::new(r"C:\Desktop\notes.txt"), "notes.txt"),
+            ("notes.txt".to_string(), 5)
+        );
 
         let edit = compute_rename_edit_client_rect(
             Rect::new(-1820, 100, -1740, 196),

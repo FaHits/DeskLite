@@ -30,22 +30,24 @@ use desklite_ui::{
     render_fence_viewport, render_inspector_viewport,
 };
 use desklite_win32::{
-    ActiveShellMenuGuard, CUSTOM_MENU_CMD_BASE, CustomMenuItem, FolderWatcher,
-    FreeDesktopController, FreeDesktopEvent, HybridMenuOutcome, IconCache, TrayIcon,
-    WM_APP_PORTAL_DIRTY, WM_APP_TRAY, all_desktop_dirs, append_lazy_desktop_background_submenu,
-    clipboard_has_files, clear_prefetched_shell_menu, enable_dark_popup_menus,
+    ActiveShellMenuGuard, CUSTOM_MENU_CMD_BASE, CustomMenuItem, DesktopWatchdogGuard,
+    FolderWatcher, FreeDesktopController, FreeDesktopEvent, HybridMenuOutcome, IconCache, TrayIcon,
+    WM_APP_PORTAL_DIRTY, WM_APP_TRAY, all_desktop_dirs, allow_dark_mode_for_window,
+    allow_foreground_self, append_lazy_desktop_background_submenu, apply_unified_menu_style,
+    clear_prefetched_shell_menu, clipboard_has_files, enable_dark_popup_menus,
     enable_per_monitor_dpi_v2, focus_window_now, force_foreground_for_popup,
     foreground_window_handle, handle_active_shell_menu_msg, handle_autostart_cli_args,
-    hide_all_fences_immediately, install_desktop_z_win_event_hooks, install_ui_thread_cloak_hook,
+    handle_watchdog_cli_args, hide_all_fences_immediately, install_desktop_z_win_event_hooks,
+    install_ui_thread_cloak_hook, install_unhandled_exception_desktop_restore,
     invoke_shell_context_command, is_desktop_dir_path, is_directly_on_desktop,
-    is_display_wake_power_broadcast, is_shell_menu_cmd_id, is_vault_path, launch_item,
+    is_display_wake_power_broadcast, is_shell_menu_cmd_id, is_vault_path, launch_item_async,
     migrate_vault_item_to_desktop, pick_folder_dialog, post_reassert_all_fences_z,
     prefetch_shell_items_menu, probe_display_topology, reassert_desktop_z_order_sync,
-    register_power_and_session_notifications, restore_all_desktop_icons, scan_portal_directory,
-    set_external_foreground_notify_target, set_shell_desktop_icons_visible, set_window_cloaked,
-    set_window_rect_no_z, set_z_reassert_notify_target, show_hybrid_shell_items_menu,
+    refresh_cached_desktop_handles, register_power_and_session_notifications,
+    restore_all_desktop_icons, scan_portal_directory, set_external_foreground_notify_target,
+    set_shell_desktop_icons_visible, set_window_cloaked, set_window_rect_no_z,
+    set_z_reassert_notify_target, show_hybrid_shell_items_menu, spawn_desktop_watchdog,
     strip_alt_tab_from_host, unregister_power_and_session_notifications,
-    warmup_shell_context_menu,
 };
 use egui::{Pos2, Vec2, ViewportBuilder, ViewportCommand, ViewportId, WindowLevel};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -84,8 +86,6 @@ const Z_REASSERT_TIMER_1: usize = 106;
 const Z_REASSERT_DELAY_1_MS: u32 = 50;
 const Z_REASSERT_TIMER_2: usize = 107;
 const Z_REASSERT_DELAY_2_MS: u32 = 170;
-const SHELL_WARMUP_TIMER: usize = 108;
-const SHELL_WARMUP_DELAY_MS: u32 = 1000;
 const PREFETCH_EXPIRE_TIMER: usize = 109;
 const PREFETCH_EXPIRE_DELAY_MS: u32 = 3000;
 const PREFETCH_DEBOUNCE_TIMER: usize = 112;
@@ -106,6 +106,7 @@ const WM_APP_REASSERT_DESKTOP_Z: u32 = WM_APP + 31;
 const WM_APP_SHOW_FENCE_ITEM_MENU: u32 = WM_APP + 32;
 const WM_APP_FAST_FREE_MENU: u32 = WM_APP + 33;
 const WM_APP_PREFETCH_SHELL_MENU: u32 = WM_APP + 34;
+const WM_APP_FAST_FREE_DRAG: u32 = WM_APP + 35;
 
 const TRAY_CMD_NEW_BLANK: u32 = 1001;
 const TRAY_CMD_OPEN_SETTINGS: u32 = 1002;
@@ -442,11 +443,46 @@ fn sync_topology_and_save(
     guard.pending_save_at = None;
 }
 
+fn begin_free_inline_rename(
+    ctrl: &FreeDesktopController,
+    path: String,
+    cur_name: String,
+    rect: Rect,
+) {
+    let free_hwnd = ctrl.hwnd();
+    if free_hwnd != 0 {
+        allow_foreground_self();
+        focus_window_now(free_hwnd);
+    }
+    ctrl.begin_inline_rename(path, cur_name, rect);
+}
+
+fn launch_free_item_async(
+    path: String,
+    free_hwnd: isize,
+    shared: Arc<Mutex<SharedFenceState>>,
+    egui_ctx: egui::Context,
+) {
+    launch_item_async(
+        &path,
+        free_hwnd,
+        Some(Box::new(move |err| {
+            let mut guard = lock_unpoisoned(&shared);
+            guard.free_toast = Some((format!("打开失败: {err}"), Instant::now()));
+            guard.mark_free_desktop_dirty(Some(&egui_ctx));
+        })),
+    );
+}
+
 fn persist_and_restore_on_exit(
     layout_path: &Path,
     shared: &Arc<Mutex<SharedFenceState>>,
+    watchdog: &Option<DesktopWatchdogGuard>,
     context: &str,
 ) {
+    if let Some(wg) = watchdog.as_ref() {
+        wg.signal_clean_exit();
+    }
     sync_topology_and_save(layout_path, shared, context);
     restore_all_desktop_icons();
 }
@@ -547,10 +583,12 @@ struct HelperState {
     hwnd: HWND,
     layout_path: PathBuf,
     shared: Arc<Mutex<SharedFenceState>>,
+    watchdog: Arc<Option<DesktopWatchdogGuard>>,
     free_desktop_ctrl: Arc<Mutex<Option<FreeDesktopController>>>,
     free_icon_menu_paths: Arc<Mutex<Vec<String>>>,
     fence_item_menu_req: Arc<Mutex<FenceItemMenuReq>>,
     fast_free_menu_event: Arc<Mutex<Option<FreeDesktopEvent>>>,
+    fast_free_drag_event: Arc<Mutex<Option<FreeDesktopEvent>>>,
     prefetch_menu_req: Arc<Mutex<PrefetchMenuReq>>,
     tx: Sender<BgEvent>,
     egui_ctx: egui::Context,
@@ -600,6 +638,61 @@ impl HelperState {
             && let Some(ctrl) = lock_unpoisoned(&self.free_desktop_ctrl).as_ref().cloned()
         {
             ctrl.update_snapshot(snap);
+        }
+    }
+
+    fn dispatch_fast_free_event(&self, ev: FreeDesktopEvent) {
+        let res = handle_free_desktop_event(ev, &self.shared);
+        if res.needs_save {
+            save_shared_now(&self.layout_path, &self.shared, "fast_free_event");
+        }
+        let ctrl_opt = lock_unpoisoned(&self.free_desktop_ctrl).as_ref().cloned();
+        if res.needs_snapshot_refresh {
+            let snap = {
+                let mut guard = lock_unpoisoned(&self.shared);
+                guard.pending_repaint_free_desktop = false;
+                build_free_desktop_snapshot(&guard)
+            };
+            if let Some(ctrl) = ctrl_opt.as_ref() {
+                ctrl.update_snapshot(snap);
+            }
+        }
+        if let Some(path) = res.launch_path {
+            let free_hwnd = ctrl_opt.as_ref().map(|c| c.hwnd()).unwrap_or(0);
+            launch_free_item_async(path, free_hwnd, Arc::clone(&self.shared), self.egui_ctx.clone());
+        }
+        if let Some((path, cur_name, rect)) = res.begin_rename
+            && let Some(ctrl) = ctrl_opt.as_ref()
+        {
+            begin_free_inline_rename(ctrl, path, cur_name, rect);
+        }
+        if !res.repaint_fences.is_empty() {
+            let guard = lock_unpoisoned(&self.shared);
+            for fid in res.repaint_fences {
+                guard.request_repaint_fence(&self.egui_ctx, fid);
+            }
+        }
+        let mut remaining_cmds = Vec::new();
+        for cmd in res.commands {
+            match cmd {
+                FenceCommand::ShowFreeDesktopMenu { screen_x, screen_y } => {
+                    self.show_free_desktop_menu(screen_x, screen_y);
+                }
+                FenceCommand::ShowFreeIconMenu {
+                    paths,
+                    screen_x,
+                    screen_y,
+                } => {
+                    self.show_free_icon_menu(paths, screen_x, screen_y);
+                }
+                other => remaining_cmds.push(other),
+            }
+        }
+        if !remaining_cmds.is_empty() {
+            lock_unpoisoned(&self.shared)
+                .pending_commands
+                .extend(remaining_cmds);
+            self.egui_ctx.request_repaint_of(ViewportId::ROOT);
         }
     }
 
@@ -683,6 +776,7 @@ impl HelperState {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
+        apply_unified_menu_style(menu);
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_NEW_BLANK as usize, w!("新建空白格子"));
             let _ = AppendMenuW(
@@ -704,6 +798,7 @@ impl HelperState {
                 w!("隐藏全部桌面格子"),
             );
             if let Ok(arrange) = CreatePopupMenu() {
+                apply_unified_menu_style(arrange);
                 let _ = AppendMenuW(
                     arrange,
                     MF_STRING,
@@ -843,6 +938,7 @@ impl HelperState {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
+        apply_unified_menu_style(menu);
         unsafe {
             if include_body_actions {
                 let paste_flags = if clipboard_has_files() {
@@ -931,6 +1027,7 @@ impl HelperState {
             if can_sort
                 && let Ok(sub) = CreatePopupMenu()
             {
+                apply_unified_menu_style(sub);
                 let _ = AppendMenuW(sub, MF_STRING, FENCE_CMD_SORT_NAME as usize, w!("按名称排序"));
                 let _ = AppendMenuW(sub, MF_STRING, FENCE_CMD_SORT_KIND as usize, w!("按类型排序"));
                 let _ = AppendMenuW(
@@ -1007,17 +1104,14 @@ impl HelperState {
     }
 
     fn show_free_desktop_menu(&self, x: i32, y: i32) {
-        let (hide_all, has_undo, free_hwnd) = {
+        let (hide_all, has_undo) = {
             let guard = lock_unpoisoned(&self.shared);
-            (
-                guard.config.hide_all_fences,
-                !guard.undo_stack.is_empty(),
-                guard.free_desktop_hwnd,
-            )
+            (guard.config.hide_all_fences, !guard.undo_stack.is_empty())
         };
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
+        apply_unified_menu_style(menu);
         let mut ignored_menus = HashSet::new();
         ignored_menus.insert(menu.0 as isize);
 
@@ -1042,6 +1136,7 @@ impl HelperState {
                 w!("隐藏全部桌面格子"),
             );
             if let Ok(arrange) = CreatePopupMenu() {
+                apply_unified_menu_style(arrange);
                 let _ = AppendMenuW(
                     arrange,
                     MF_STRING,
@@ -1103,11 +1198,6 @@ impl HelperState {
             );
         }
 
-        let owner_hwnd = if free_hwnd != 0 {
-            HWND(free_hwnd as *mut _)
-        } else {
-            self.hwnd
-        };
         let lazy_bg_sub = append_lazy_desktop_background_submenu(
             menu,
             "系统桌面菜单 (新建 / 显示 / 个性化)",
@@ -1126,7 +1216,7 @@ impl HelperState {
         let (cmd, lazy_cm) = {
             let _popup_guard = MenuPopupActiveGuard::enter(&self.shared);
             let mut shell_guard = lazy_bg_sub.map(|sub_h| {
-                ActiveShellMenuGuard::install_lazy_desktop_bg(sub_h, owner_hwnd, ignored_menus)
+                ActiveShellMenuGuard::install_lazy_desktop_bg(sub_h, self.hwnd, ignored_menus)
             });
             force_foreground_for_popup(self.hwnd.0 as isize);
             let res = unsafe {
@@ -1152,7 +1242,7 @@ impl HelperState {
         if let Some(cm) = lazy_cm
             && is_shell_menu_cmd_id(raw_cmd)
         {
-            if invoke_shell_context_command(&cm, owner_hwnd, raw_cmd - 1, x, y).is_ok() {
+            if invoke_shell_context_command(&cm, self.hwnd, raw_cmd - 1, x, y).is_ok() {
                 let _ = self.tx.send(BgEvent::DesktopDirty);
                 self.egui_ctx.request_repaint_of(ViewportId::ROOT);
             }
@@ -1402,14 +1492,9 @@ impl HelperState {
         }
         let fallback = Self::build_item_fallback_menu(&paths, &bucket_targets, None);
         let free_hwnd = lock_unpoisoned(&self.shared).free_desktop_hwnd;
-        let invoke_hwnd = if free_hwnd != 0 {
-            HWND(free_hwnd as *mut _)
-        } else {
-            self.hwnd
-        };
 
         let outcome = show_hybrid_shell_items_menu(
-            invoke_hwnd,
+            self.hwnd,
             &paths,
             x,
             y,
@@ -1546,14 +1631,9 @@ impl HelperState {
                 .copied()
                 .unwrap_or(guard.free_desktop_hwnd)
         };
-        let invoke_hwnd = if fence_hwnd != 0 {
-            HWND(fence_hwnd as *mut _)
-        } else {
-            self.hwnd
-        };
 
         let outcome = show_hybrid_shell_items_menu(
-            invoke_hwnd,
+            self.hwnd,
             &paths,
             x,
             y,
@@ -1691,38 +1771,13 @@ unsafe extern "system" fn helper_wnd_proc(
         }
         WM_APP_FAST_FREE_MENU => {
             if let Some(ev) = lock_unpoisoned(&st.fast_free_menu_event).take() {
-                let res = handle_free_desktop_event(ev, &st.shared);
-                if res.needs_snapshot_refresh {
-                    let snap = {
-                        let mut guard = lock_unpoisoned(&st.shared);
-                        guard.pending_repaint_free_desktop = false;
-                        build_free_desktop_snapshot(&guard)
-                    };
-                    if let Some(ctrl) = lock_unpoisoned(&st.free_desktop_ctrl).as_ref().cloned() {
-                        ctrl.update_snapshot(snap);
-                    }
-                }
-                if !res.repaint_fences.is_empty() {
-                    let guard = lock_unpoisoned(&st.shared);
-                    for fid in res.repaint_fences {
-                        guard.request_repaint_fence(&st.egui_ctx, fid);
-                    }
-                }
-                for cmd in res.commands {
-                    match cmd {
-                        FenceCommand::ShowFreeDesktopMenu { screen_x, screen_y } => {
-                            st.show_free_desktop_menu(screen_x, screen_y);
-                        }
-                        FenceCommand::ShowFreeIconMenu {
-                            paths,
-                            screen_x,
-                            screen_y,
-                        } => {
-                            st.show_free_icon_menu(paths, screen_x, screen_y);
-                        }
-                        _ => {}
-                    }
-                }
+                st.dispatch_fast_free_event(ev);
+            }
+            LRESULT(0)
+        }
+        WM_APP_FAST_FREE_DRAG => {
+            if let Some(ev) = lock_unpoisoned(&st.fast_free_drag_event).take() {
+                st.dispatch_fast_free_event(ev);
             }
             LRESULT(0)
         }
@@ -1779,7 +1834,6 @@ unsafe extern "system" fn helper_wnd_proc(
             let _ = unsafe { KillTimer(Some(hwnd), TRANSIENT_RETRY_TIMER) };
             let _ = unsafe { KillTimer(Some(hwnd), Z_REASSERT_TIMER_1) };
             let _ = unsafe { KillTimer(Some(hwnd), Z_REASSERT_TIMER_2) };
-            let _ = unsafe { KillTimer(Some(hwnd), SHELL_WARMUP_TIMER) };
             let _ = unsafe { KillTimer(Some(hwnd), PREFETCH_EXPIRE_TIMER) };
             clear_prefetched_shell_menu();
             unsafe { PostQuitMessage(0) };
@@ -1906,34 +1960,8 @@ unsafe extern "system" fn helper_wnd_proc(
                     st.tray = TrayIcon::new(hwnd, 1, "DeskLite 桌面整理").ok();
                 }
                 let _ = set_shell_desktop_icons_visible(false);
+                refresh_cached_desktop_handles();
                 post_reassert_all_fences_z();
-            }
-            LRESULT(0)
-        }
-        WM_TIMER if wparam.0 == SHELL_WARMUP_TIMER => {
-            let _ = unsafe { KillTimer(Some(hwnd), SHELL_WARMUP_TIMER) };
-            if !st.shutting_down {
-                let sample_path = {
-                    let guard = lock_unpoisoned(&st.shared);
-                    guard
-                        .config
-                        .active_free_icons()
-                        .iter()
-                        .map(|ic| ic.id.clone())
-                        .chain(
-                            guard
-                                .config
-                                .fences
-                                .iter()
-                                .flat_map(|f| f.items.iter().map(|it| it.path.clone())),
-                        )
-                        .find(|p| Path::new(p).exists())
-                };
-                if let Some(sample) = sample_path {
-                    // Run directly on the persistent helper STA thread so third-party Shell COM
-                    // extensions stay cached inside the exact apartment that pops context menus.
-                    warmup_shell_context_menu(&sample);
-                }
             }
             LRESULT(0)
         }
@@ -1979,7 +2007,7 @@ unsafe extern "system" fn helper_wnd_proc(
                 if let Some(ctrl) = lock_unpoisoned(&st.free_desktop_ctrl).as_ref().cloned() {
                     ctrl.shutdown();
                 }
-                persist_and_restore_on_exit(&st.layout_path, &st.shared, "WM_ENDSESSION");
+                persist_and_restore_on_exit(&st.layout_path, &st.shared, &st.watchdog, "WM_ENDSESSION");
             } else if !st.shutting_down {
                 let _ = set_shell_desktop_icons_visible(false);
                 post_reassert_all_fences_z();
@@ -2011,10 +2039,12 @@ unsafe extern "system" fn helper_wnd_proc(
 fn spawn_win32_helper(
     layout_path: PathBuf,
     shared: Arc<Mutex<SharedFenceState>>,
+    watchdog: Arc<Option<DesktopWatchdogGuard>>,
     free_desktop_ctrl: Arc<Mutex<Option<FreeDesktopController>>>,
     free_icon_menu_paths: Arc<Mutex<Vec<String>>>,
     fence_item_menu_req: Arc<Mutex<FenceItemMenuReq>>,
     fast_free_menu_event: Arc<Mutex<Option<FreeDesktopEvent>>>,
+    fast_free_drag_event: Arc<Mutex<Option<FreeDesktopEvent>>>,
     prefetch_menu_req: Arc<Mutex<PrefetchMenuReq>>,
     tx: Sender<BgEvent>,
     egui_ctx: egui::Context,
@@ -2056,15 +2086,18 @@ fn spawn_win32_helper(
             let _ = hwnd_tx.send(0);
             return;
         };
+        allow_dark_mode_for_window(hwnd.0 as isize);
 
         let mut helper = Box::new(HelperState {
             hwnd,
             layout_path,
             shared,
+            watchdog,
             free_desktop_ctrl,
             free_icon_menu_paths,
             fence_item_menu_req,
             fast_free_menu_event,
+            fast_free_drag_event,
             prefetch_menu_req,
             tx,
             egui_ctx,
@@ -2085,9 +2118,6 @@ fn spawn_win32_helper(
         set_external_foreground_notify_target(hwnd.0 as isize, WM_APP_EXTERNAL_FOREGROUND);
         set_z_reassert_notify_target(hwnd.0 as isize, WM_APP_REASSERT_DESKTOP_Z);
         let _z_hooks = install_desktop_z_win_event_hooks();
-        unsafe {
-            SetTimer(Some(hwnd), SHELL_WARMUP_TIMER, SHELL_WARMUP_DELAY_MS, None);
-        }
         let _ = hwnd_tx.send(hwnd.0 as isize);
 
         let mut msg = MSG::default();
@@ -2112,6 +2142,7 @@ fn spawn_win32_helper(
 struct DeskLiteEguiApp {
     layout_path: PathBuf,
     shared: Arc<Mutex<SharedFenceState>>,
+    watchdog: Arc<Option<DesktopWatchdogGuard>>,
     free_desktop_ctrl: FreeDesktopController,
     free_desktop_rx: Receiver<FreeDesktopEvent>,
     free_icon_menu_paths: Arc<Mutex<Vec<String>>>,
@@ -2164,7 +2195,7 @@ impl DeskLiteEguiApp {
             self.shutting_down = true;
             hide_all_fences_immediately();
             self.free_desktop_ctrl.shutdown();
-            persist_and_restore_on_exit(&self.layout_path, &self.shared, "shutdown");
+            persist_and_restore_on_exit(&self.layout_path, &self.shared, &self.watchdog, "shutdown");
             self.post_helper(WM_APP_SHUTDOWN, WPARAM(0), LPARAM(0));
         }
         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -2458,8 +2489,7 @@ impl DeskLiteEguiApp {
                         && let Some((path, cur_name, rect)) =
                             pending_free_rename(&lock_unpoisoned(&self.shared))
                     {
-                        self.free_desktop_ctrl
-                            .begin_inline_rename(path, cur_name, rect);
+                        begin_free_inline_rename(&self.free_desktop_ctrl, path, cur_name, rect);
                     }
                     needs_free_snapshot = true;
                 }
@@ -2552,16 +2582,16 @@ impl DeskLiteEguiApp {
             if res.needs_snapshot_refresh {
                 needs_free_snapshot = true;
             }
-            if let Some(path) = res.launch_path
-                && let Err(err) = launch_item(&path)
-            {
-                lock_unpoisoned(&self.shared).free_toast =
-                    Some((format!("打开失败: {err}"), Instant::now()));
-                needs_free_snapshot = true;
+            if let Some(path) = res.launch_path {
+                launch_free_item_async(
+                    path,
+                    self.free_desktop_ctrl.hwnd(),
+                    Arc::clone(&self.shared),
+                    ctx.clone(),
+                );
             }
             if let Some((path, cur_name, rect)) = res.begin_rename {
-                self.free_desktop_ctrl
-                    .begin_inline_rename(path, cur_name, rect);
+                begin_free_inline_rename(&self.free_desktop_ctrl, path, cur_name, rect);
             }
             if !res.repaint_fences.is_empty() {
                 let guard = lock_unpoisoned(&self.shared);
@@ -2921,7 +2951,7 @@ impl eframe::App for DeskLiteEguiApp {
             self.shutting_down = true;
             hide_all_fences_immediately();
             self.free_desktop_ctrl.shutdown();
-            persist_and_restore_on_exit(&self.layout_path, &self.shared, "on_exit");
+            persist_and_restore_on_exit(&self.layout_path, &self.shared, &self.watchdog, "on_exit");
             self.post_helper(WM_APP_SHUTDOWN, WPARAM(0), LPARAM(0));
         }
     }
@@ -2929,6 +2959,9 @@ impl eframe::App for DeskLiteEguiApp {
 
 fn main() {
     let cli_args: Vec<String> = std::env::args().collect();
+    if let Some(code) = handle_watchdog_cli_args(&cli_args) {
+        std::process::exit(code);
+    }
     if let Some(code) = handle_autostart_cli_args(&cli_args) {
         std::process::exit(code);
     }
@@ -2961,11 +2994,15 @@ fn main() {
     }
 
     let _ = set_shell_desktop_icons_visible(false);
+    refresh_cached_desktop_handles();
+    install_unhandled_exception_desktop_restore();
+    let watchdog_guard = Arc::new(spawn_desktop_watchdog());
 
     let free_desktop_ctrl_slot = Arc::new(Mutex::new(None));
     let free_icon_menu_paths = Arc::new(Mutex::new(Vec::new()));
     let fence_item_menu_req = Arc::new(Mutex::new(None));
     let fast_free_menu_event = Arc::new(Mutex::new(None));
+    let fast_free_drag_event = Arc::new(Mutex::new(None));
     let prefetch_menu_req = Arc::new(Mutex::new(None));
     let (tx, rx) = mpsc::channel();
 
@@ -2980,8 +3017,9 @@ fn main() {
         clipboard_shortcuts: false,
         ..Default::default()
     };
-    native_options.glow_options.vsync = false;
+    native_options.glow_options.vsync = true;
 
+    let watchdog_for_app = Arc::clone(&watchdog_guard);
     let _ = eframe::run_native(
         "DeskLite",
         native_options,
@@ -2991,10 +3029,12 @@ fn main() {
             let helper_hwnd = spawn_win32_helper(
                 layout_path.clone(),
                 Arc::clone(&shared),
+                Arc::clone(&watchdog_for_app),
                 Arc::clone(&free_desktop_ctrl_slot),
                 Arc::clone(&free_icon_menu_paths),
                 Arc::clone(&fence_item_menu_req),
                 Arc::clone(&fast_free_menu_event),
+                Arc::clone(&fast_free_drag_event),
                 Arc::clone(&prefetch_menu_req),
                 tx.clone(),
                 cc.egui_ctx.clone(),
@@ -3003,6 +3043,9 @@ fn main() {
                 match FreeDesktopController::spawn(helper_hwnd, WM_APP_FREE_DESKTOP_EVENT) {
                     Ok(pair) => pair,
                     Err(err) => {
+                        if let Some(wg) = watchdog_for_app.as_ref() {
+                            wg.signal_clean_exit();
+                        }
                         restore_all_desktop_icons();
                         if helper_hwnd != 0 {
                             unsafe {
@@ -3022,6 +3065,11 @@ fn main() {
                     helper_hwnd,
                     WM_APP_FAST_FREE_MENU,
                     Arc::clone(&fast_free_menu_event),
+                );
+                free_desktop_ctrl.set_fast_drag_target(
+                    helper_hwnd,
+                    WM_APP_FAST_FREE_DRAG,
+                    Arc::clone(&fast_free_drag_event),
                 );
                 *lock_unpoisoned(&free_desktop_ctrl_slot) = Some(free_desktop_ctrl.clone());
             }
@@ -3111,6 +3159,7 @@ fn main() {
             Ok(Box::new(DeskLiteEguiApp {
                 layout_path,
                 shared,
+                watchdog: watchdog_for_app,
                 free_desktop_ctrl,
                 free_desktop_rx,
                 free_icon_menu_paths,
@@ -3124,5 +3173,8 @@ fn main() {
             }))
         }),
     );
+    if let Some(wg) = watchdog_guard.as_ref() {
+        wg.signal_clean_exit();
+    }
     restore_all_desktop_icons();
 }
