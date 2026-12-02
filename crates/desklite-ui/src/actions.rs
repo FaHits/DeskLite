@@ -17,7 +17,7 @@ use desklite_win32::{
     set_clipboard_files_for_window, set_file_drag_active, set_hwnd_locked, show_file_properties,
     start_file_drag_out_async, trash_files, user_desktop_dir,
 };
-use egui::{Key, Pos2, Vec2, ViewportCommand};
+use egui::{Key, Pos2, Vec2, ViewportCommand, ViewportId};
 
 use crate::inspector::open_param_editor_for_fence;
 use crate::item_grid::ItemUiAction;
@@ -1376,7 +1376,7 @@ pub fn toggle_collapse(
     spec: &FenceSpec,
     shared: &Arc<Mutex<SharedFenceState>>,
     ctx: &egui::Context,
-    out: &mut FenceUiOutput,
+    _out: &mut FenceUiOutput,
 ) {
     let new_collapsed = !spec.collapsed;
     let ppp = ctx.pixels_per_point().max(0.5);
@@ -1423,11 +1423,19 @@ pub fn toggle_collapse(
                 l != expanded_rect.left || t != expanded_rect.top
             }));
 
+    let prev_was_shrinking = matches!(
+        guard.collapse_anims.get(&fence_id).map(|a| a.phase),
+        Some(CollapseAnimPhase::WaitCollapseShrink)
+    );
+    let actual_outer_h = live_outer.map(|(_, t, _, b)| (b - t).max(collapsed_phys_h));
     let (from_phys_h, existing_surface_h) =
         if let Some(prev_anim) = guard.collapse_anims.get(&fence_id) {
             let h = match prev_anim.phase {
                 CollapseAnimPhase::WaitExpandSurface => prev_anim.from_phys_h,
-                CollapseAnimPhase::WaitCollapseShrink => prev_anim.to_phys_h,
+                CollapseAnimPhase::WaitCollapseShrink => actual_outer_h
+                    .unwrap_or(prev_anim.to_phys_h)
+                    .min(prev_anim.to_phys_h)
+                    .max(collapsed_phys_h),
                 CollapseAnimPhase::Animating => {
                     let raw_t = prev_anim.started_at.elapsed().as_secs_f32()
                         / (prev_anim.duration_ms.max(1) as f32 / 1000.0);
@@ -1437,9 +1445,19 @@ pub fn toggle_collapse(
                         .round() as i32
                 }
             };
-            (h, prev_anim.surface_phys_h.max(h))
-        } else if let Some((_, t, _, b)) = live_outer {
-            let h = (b - t).max(collapsed_phys_h);
+            // Never trust a stale WaitCollapseShrink `surface_phys_h` when re-expanding.
+            let surf = if matches!(prev_anim.phase, CollapseAnimPhase::WaitCollapseShrink) {
+                actual_outer_h.unwrap_or(prev_anim.to_phys_h).max(h)
+            } else if !new_collapsed {
+                actual_outer_h
+                    .map(|ah| ah.min(prev_anim.surface_phys_h))
+                    .unwrap_or(prev_anim.surface_phys_h)
+                    .max(h)
+            } else {
+                prev_anim.surface_phys_h.max(h)
+            };
+            (h, surf)
+        } else if let Some(h) = actual_outer_h {
             (h, h)
         } else if spec.collapsed {
             (collapsed_phys_h, collapsed_phys_h)
@@ -1449,7 +1467,11 @@ pub fn toggle_collapse(
 
     if my_hwnd != 0 {
         let surface_phys_h = existing_surface_h.max(to_phys_h).max(from_phys_h);
-        let phase = if !new_collapsed && surface_phys_h > existing_surface_h + 2 {
+        let needs_expand_resize = !new_collapsed
+            && (prev_was_shrinking
+                || surface_phys_h > existing_surface_h + 2
+                || actual_outer_h.is_some_and(|ah| ah < surface_phys_h - 2));
+        let phase = if needs_expand_resize {
             // Clip first so growing the HWND to `surface_phys_h` never exposes an unrendered slab.
             desklite_win32::set_window_clip_rect(my_hwnd, cur_w_phys, from_phys_h);
             desklite_win32::set_window_rect_no_z(
@@ -1505,15 +1527,27 @@ pub fn toggle_collapse(
     ctx.request_repaint();
     guard
         .pending_collapse_until
-        .insert(fence_id, Instant::now() + Duration::from_millis(650));
+        .insert(fence_id, Instant::now() + Duration::from_millis(850));
+    let mut updated_rect = None;
     if let Some(f) = guard.config.fence_mut(fence_id) {
         f.collapsed = new_collapsed;
         if !new_collapsed && expanded_rect != spec.rect {
             f.rect = expanded_rect;
         }
+        updated_rect = Some(f.rect);
         guard.dirty_layout = true;
-        out.needs_immediate_save = true;
     }
+    if let Some(rect) = updated_rect {
+        guard.update_builder_rect(fence_id, rect, new_collapsed);
+    }
+    let save_delay = Duration::from_millis(350);
+    let next_save = Instant::now() + save_delay;
+    guard.pending_save_at = Some(
+        guard
+            .pending_save_at
+            .map_or(next_save, |existing| existing.min(next_save)),
+    );
+    ctx.request_repaint_after_for(save_delay, ViewportId::ROOT);
     if !new_collapsed && expanded_rect != spec.rect {
         guard
             .config

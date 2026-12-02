@@ -202,7 +202,8 @@ pub fn extract_file_icon_pbgra(path: &Path) -> Option<DecodedIcon> {
     ensure_thread_com_init();
     let raw = path.to_string_lossy();
     let path_str = raw.as_ref();
-    if path.exists()
+    let is_virtual = path_str.starts_with("::{");
+    if (is_virtual || path.exists())
         && let Some(jumbo_hicon) = load_sys_image_list_icon(path_str, SHIL_JUMBO as i32)
     {
         let jumbo = hicon_to_pbgra(jumbo_hicon);
@@ -242,11 +243,38 @@ fn has_pixels_outside_top_left(icon: &DecodedIcon, threshold: u32) -> bool {
     false
 }
 
+unsafe fn get_icon_from_sys_image_list_locked(icon_index: i32, list_id: i32) -> Option<HICON> {
+    if let Ok(img_list) = unsafe { SHGetImageList::<IImageList>(list_id) }
+        && let Ok(hicon) = unsafe { img_list.GetIcon(icon_index, 0) }
+        && !hicon.is_invalid()
+    {
+        return Some(hicon);
+    }
+    None
+}
+
 fn load_sys_image_list_icon(path: &str, list_id: i32) -> Option<HICON> {
     let wpath = HSTRING::from(path);
     let mut sfi = SHFILEINFOW::default();
     let _shell_guard = ICON_SHELL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
+        if path.starts_with("::{") {
+            let mut pidl = std::ptr::null_mut();
+            if SHParseDisplayName(&wpath, None, &mut pidl, 0, None).is_ok() && !pidl.is_null() {
+                let res = SHGetFileInfoW(
+                    PCWSTR(pidl.cast()),
+                    FILE_ATTRIBUTE_NORMAL,
+                    Some(&mut sfi),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_PIDL | SHGFI_SYSICONINDEX,
+                );
+                CoTaskMemFree(Some(pidl.cast()));
+                if res != 0 {
+                    return get_icon_from_sys_image_list_locked(sfi.iIcon, list_id);
+                }
+            }
+            return None;
+        }
         let res = SHGetFileInfoW(
             &wpath,
             FILE_ATTRIBUTE_NORMAL,
@@ -254,12 +282,8 @@ fn load_sys_image_list_icon(path: &str, list_id: i32) -> Option<HICON> {
             std::mem::size_of::<SHFILEINFOW>() as u32,
             SHGFI_SYSICONINDEX,
         );
-        if res != 0
-            && let Ok(img_list) = SHGetImageList::<IImageList>(list_id)
-            && let Ok(hicon) = img_list.GetIcon(sfi.iIcon, 0)
-            && !hicon.is_invalid()
-        {
-            return Some(hicon);
+        if res != 0 {
+            return get_icon_from_sys_image_list_locked(sfi.iIcon, list_id);
         }
     }
     None
@@ -318,6 +342,22 @@ fn load_hicon_for_path(path: &str) -> Option<HICON> {
             let mut pidl = std::ptr::null_mut();
             if SHParseDisplayName(&wpath, None, &mut pidl, 0, None).is_ok() && !pidl.is_null() {
                 let mut sfi = SHFILEINFOW::default();
+                let idx_res = SHGetFileInfoW(
+                    PCWSTR(pidl.cast()),
+                    FILE_ATTRIBUTE_NORMAL,
+                    Some(&mut sfi),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_PIDL | SHGFI_SYSICONINDEX,
+                );
+                if idx_res != 0
+                    && let Some(hicon) =
+                        get_icon_from_sys_image_list_locked(sfi.iIcon, SHIL_EXTRALARGE as i32)
+                {
+                    CoTaskMemFree(Some(pidl.cast()));
+                    return Some(hicon);
+                }
+
+                sfi = SHFILEINFOW::default();
                 let ok = SHGetFileInfoW(
                     PCWSTR(pidl.cast()),
                     FILE_ATTRIBUTE_NORMAL,
@@ -347,9 +387,8 @@ fn load_hicon_for_path(path: &str) -> Option<HICON> {
                 SHGFI_SYSICONINDEX,
             );
             if res != 0
-                && let Ok(img_list) = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32)
-                && let Ok(hicon) = img_list.GetIcon(sfi.iIcon, 0)
-                && !hicon.is_invalid()
+                && let Some(hicon) =
+                    get_icon_from_sys_image_list_locked(sfi.iIcon, SHIL_EXTRALARGE as i32)
             {
                 return Some(hicon);
             }

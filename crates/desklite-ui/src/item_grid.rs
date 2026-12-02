@@ -576,9 +576,10 @@ pub fn handle_rename_text_edit(
             file_stem_char_len(&rp.draft)
         };
         if let Some(mut state) = egui::TextEdit::load_state(ctx, out_te.id) {
+            // Put primary at 0 so single-line scroll keeps the start of long names visible.
             state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
                 egui::text::CCursor::new(stem_len),
+                egui::text::CCursor::new(0),
             )));
             state.store(ctx, out_te.id);
         }
@@ -649,9 +650,35 @@ pub fn render_grid_item_renaming(
         );
     }
     let edit_y = (top_y + icon_sz + gap).round();
+    let draft_text = lock_unpoisoned(shared)
+        .item_rename_prompt
+        .as_ref()
+        .filter(|rp| rp.fence_id == fence_id)
+        .map(|rp| rp.draft.clone())
+        .unwrap_or_default();
+    let edit_font = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::proportional(font_size.max(13.5)));
+    let measured_w = ui
+        .painter()
+        .layout_no_wrap(draft_text, edit_font, Color32::WHITE)
+        .size()
+        .x;
+    let clamped_bounds = clip_rect.shrink2(egui::vec2(4.0, 0.0));
+    let max_w = (clip_rect.width() - 8.0).max(48.0);
+    let edit_w = (measured_w + 26.0).max(rect.width() - 4.0).min(max_w);
+    let min_x = if clamped_bounds.width() >= edit_w {
+        (rect.center().x - edit_w * 0.5).clamp(clamped_bounds.min.x, clamped_bounds.max.x - edit_w)
+    } else {
+        clamped_bounds.min.x
+    };
+    let max_x = (min_x + edit_w).min(clamped_bounds.max.x);
     let edit_rect = egui::Rect::from_min_max(
-        Pos2::new(rect.min.x + 2.0, edit_y),
-        Pos2::new(rect.max.x - 2.0, edit_y + edit_h),
+        Pos2::new(min_x.round(), edit_y),
+        Pos2::new(max_x.round(), edit_y + edit_h),
     );
     let (commit, cancel) =
         handle_rename_text_edit(ui, edit_rect, clip_rect, fence_id, shared, ctx);

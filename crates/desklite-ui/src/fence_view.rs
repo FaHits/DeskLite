@@ -94,14 +94,27 @@ fn ensure_fence_attached(fence_id: i32, shared: &Arc<Mutex<SharedFenceState>>) {
     if all_bucket_fence_hwnds().contains(&raw_hwnd) {
         let mut guard = lock_unpoisoned(shared);
         guard.register_fence_hwnd(fence_id, raw_hwnd);
-        guard.pending_reveal_fences.insert(fence_id, 1);
+        guard.pending_reveal_fences.insert(fence_id, 2);
     }
 }
 
-fn detect_resize_edge(rect: egui::Rect, pos: Pos2, collapsed: bool) -> Option<ResizeDirection> {
+fn detect_resize_edge(
+    rect: egui::Rect,
+    pos: Pos2,
+    collapsed: bool,
+    locked: bool,
+) -> Option<ResizeDirection> {
+    let btn_strip_w = if locked { 126.0 } else { 100.0 };
+    if pos.y >= rect.min.y + 3.5
+        && pos.y <= rect.min.y + COLLAPSED_HEIGHT
+        && pos.x >= rect.max.x - btn_strip_w
+        && pos.x <= rect.max.x - RESIZE_EDGE
+    {
+        return None;
+    }
     let left = pos.x - rect.min.x < RESIZE_EDGE;
     let right = rect.max.x - pos.x < RESIZE_EDGE;
-    let top = pos.y - rect.min.y < RESIZE_EDGE;
+    let top = pos.y - rect.min.y < 3.5;
     let bottom = rect.max.y - pos.y < RESIZE_EDGE;
     if collapsed {
         return match (left, right) {
@@ -607,8 +620,11 @@ pub fn render_fence_viewport(
                 let mut guard = lock_unpoisoned(shared);
                 let live_h = spec.rect.height().max(MIN_FENCE_HEIGHT);
                 let live_rect = Rect::new(nx, ny, nx + td.width.max(MIN_FENCE_WIDTH), ny + live_h);
-                if let Some(f) = guard.config.fence_mut(fence_id) {
+                if let Some(collapsed) = guard.config.fence_mut(fence_id).map(|f| {
                     f.rect = live_rect;
+                    f.collapsed
+                }) {
+                    guard.update_builder_rect(fence_id, live_rect, collapsed);
                 }
                 if guard
                     .inspector
@@ -641,8 +657,11 @@ pub fn render_fence_viewport(
                 } else {
                     snapped
                 };
-                if let Some(f) = guard.config.fence_mut(fence_id) {
+                if let Some(collapsed) = guard.config.fence_mut(fence_id).map(|f| {
                     f.rect = final_rect;
+                    f.collapsed
+                }) {
+                    guard.update_builder_rect(fence_id, final_rect, collapsed);
                 }
                 guard.config.update_active_snapshot_rect(fence_id, final_rect);
                 guard.mark_debounced_save(&ctx);
@@ -729,7 +748,7 @@ pub fn render_fence_viewport(
                 spec.rect.top,
                 spec.rect.width().max(MIN_FENCE_WIDTH),
             ));
-        match anim.phase {
+        let anim_result = match anim.phase {
             CollapseAnimPhase::WaitExpandSurface => {
                 let surface_ready = screen_phys_h >= anim.surface_phys_h - 2
                     || anim.started_at.elapsed() >= Duration::from_millis(120);
@@ -804,7 +823,13 @@ pub fn render_fence_viewport(
                     (true, 0.0, Some(anim.to_phys_h as f32 / ppp))
                 }
             }
+        };
+        if anim_result.0 {
+            lock_unpoisoned(shared)
+                .pending_collapse_until
+                .insert(fence_id, Instant::now() + Duration::from_millis(450));
         }
+        anim_result
     } else {
         (false, if spec.collapsed { 0.0 } else { 1.0 }, None)
     };
@@ -921,8 +946,11 @@ pub fn render_fence_viewport(
                 };
 
                 let mut guard = lock_unpoisoned(shared);
-                if let Some(f) = guard.config.fence_mut(fence_id) {
+                if let Some(collapsed) = guard.config.fence_mut(fence_id).map(|f| {
                     f.rect = final_rect;
+                    f.collapsed
+                }) {
+                    guard.update_builder_rect(fence_id, final_rect, collapsed);
                 }
                 guard.config.update_active_snapshot_rect(fence_id, final_rect);
                 guard.mark_debounced_save(&ctx);
@@ -950,7 +978,7 @@ pub fn render_fence_viewport(
         None
     } else {
         ctx.input(|i| i.pointer.hover_pos())
-            .and_then(|pos| detect_resize_edge(win_rect, pos, spec.collapsed))
+            .and_then(|pos| detect_resize_edge(win_rect, pos, spec.collapsed, spec.locked))
     };
     if let Some(dir) = resize_dir {
         ctx.set_cursor_icon(resize_cursor(dir));
@@ -1303,7 +1331,19 @@ pub fn render_fence_viewport(
                                     .is_some_and(|p| title_rect.expand(3.0).contains(p))
                         });
                         let mut quick_second_click = false;
-                        if title_resp.clicked() {
+                        let released_in_title = !is_title_dragging
+                            && ctx.input(|i| {
+                                i.pointer.button_released(PointerButton::Primary)
+                                    && i.pointer
+                                        .interact_pos()
+                                        .is_some_and(|p| title_rect.expand(3.0).contains(p))
+                                    && i.pointer.press_origin().is_some_and(|o| {
+                                        i.pointer
+                                            .interact_pos()
+                                            .is_some_and(|p| (p - o).length() <= 5.5)
+                                    })
+                            });
+                        if title_resp.clicked() || released_in_title {
                             let now = Instant::now();
                             let mut guard = lock_unpoisoned(shared);
                             if let Some(prev) = guard.last_title_click.get(&fence_id)
@@ -1324,7 +1364,7 @@ pub fn render_fence_viewport(
                                 i.pointer
                                     .press_origin()
                                     .zip(i.pointer.interact_pos())
-                                    .filter(|(a, b)| (*b - *a).length() > 4.0)
+                                    .filter(|(a, b)| (*b - *a).length() > 5.5)
                                     .map(|(a, _)| a)
                             });
                             if let Some(origin) = press_origin
@@ -1990,13 +2030,22 @@ pub fn render_fence_viewport(
             } else {
                 spec.rect.height().max(MIN_FENCE_HEIGHT)
             };
-            desklite_win32::set_window_rect_no_z(
-                my_hwnd,
-                spec.rect.left,
-                spec.rect.top,
-                spec.rect.width().max(MIN_FENCE_WIDTH),
-                target_h,
-            );
+            let target_w = spec.rect.width().max(MIN_FENCE_WIDTH);
+            let needs_rect = live_phys_rect.is_none_or(|r| {
+                r.left != spec.rect.left
+                    || r.top != spec.rect.top
+                    || r.width() != target_w
+                    || r.height() != target_h
+            });
+            if needs_rect {
+                desklite_win32::set_window_rect_no_z(
+                    my_hwnd,
+                    spec.rect.left,
+                    spec.rect.top,
+                    target_w,
+                    target_h,
+                );
+            }
             lock_unpoisoned(shared)
                 .pending_reveal_fences
                 .insert(fence_id, step - 1);

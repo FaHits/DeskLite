@@ -540,13 +540,23 @@ pub fn handle_free_desktop_event(
                 screen_y,
             });
         }
-        FreeDesktopEvent::StartDragIcons { start_screen } => {
+        FreeDesktopEvent::StartDragIcons { path, start_screen } => {
             let drag_paths = {
                 let mut guard = lock_unpoisoned(shared);
                 res.repaint_fences = collect_non_empty_selected_fences(&guard);
                 guard.clear_all_selections_except(Some(SelectionScope::FreeDesktop));
-                if let Some(hit_idx) =
-                    hit_test_free_icon_index(&guard, start_screen.0, start_screen.1)
+                let path_key = normalize_path_key(&path);
+                let hit_idx = if !path_key.is_empty() {
+                    guard
+                        .config
+                        .active_free_icons()
+                        .iter()
+                        .position(|ic| normalize_path_key(&ic.id) == path_key)
+                } else {
+                    None
+                }
+                .or_else(|| hit_test_free_icon_index(&guard, start_screen.0, start_screen.1));
+                if let Some(hit_idx) = hit_idx
                     && let Some(hit_icon) = guard.config.active_free_icons().get(hit_idx).cloned()
                 {
                     let hit_key = normalize_path_key(&hit_icon.id);

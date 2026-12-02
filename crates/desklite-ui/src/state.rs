@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -321,7 +322,10 @@ pub struct SharedFenceState {
     pub icon_cache: IconCache,
     pub textures: HashMap<String, Option<TextureHandle>>,
     pub pending_icon_keys: HashSet<String>,
+    pub pending_icon_fences: HashMap<String, HashSet<i32>>,
+    pub retried_icon_keys: HashSet<String>,
     pub failed_icon_keys: HashSet<String>,
+    pub in_flight_icon_jobs: Arc<AtomicUsize>,
     pub icon_queue: Arc<IconWorkQueue>,
     pub icon_inbox: Arc<IconResultInbox>,
     pub icon_workers_started: bool,
@@ -399,7 +403,10 @@ impl SharedFenceState {
             icon_cache,
             textures: HashMap::new(),
             pending_icon_keys: HashSet::new(),
+            pending_icon_fences: HashMap::new(),
+            retried_icon_keys: HashSet::new(),
             failed_icon_keys: HashSet::new(),
+            in_flight_icon_jobs: Arc::new(AtomicUsize::new(0)),
             icon_queue: Arc::new((Mutex::new((VecDeque::new(), None)), Condvar::new())),
             icon_inbox: Arc::new(Mutex::new(Vec::new())),
             icon_workers_started: false,
@@ -839,11 +846,15 @@ impl SharedFenceState {
         if !key.is_empty() {
             self.textures.remove(&key);
             self.pending_icon_keys.remove(&key);
+            self.pending_icon_fences.remove(&key);
+            self.retried_icon_keys.remove(&key);
             self.failed_icon_keys.remove(&key);
         }
         let low = path.to_ascii_lowercase();
         self.textures.remove(&low);
         self.pending_icon_keys.remove(&low);
+        self.pending_icon_fences.remove(&low);
+        self.retried_icon_keys.remove(&low);
         self.failed_icon_keys.remove(&low);
         self.icon_cache.invalidate_path(Path::new(path));
     }
@@ -878,39 +889,45 @@ impl SharedFenceState {
         for _ in 0..2 {
             let queue = Arc::clone(&self.icon_queue);
             let inbox = Arc::clone(&self.icon_inbox);
+            let in_flight = Arc::clone(&self.in_flight_icon_jobs);
             std::thread::spawn(move || {
                 let (lock, cvar) = &*queue;
                 loop {
-                    let (job, ctx_opt, is_last_in_batch) = {
+                    let (job, ctx_opt) = {
                         let mut guard = lock_unpoisoned(lock);
                         while guard.0.is_empty() {
                             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                         let item = guard.0.pop_front();
                         let ctx = guard.1.clone();
-                        let empty_now = guard.0.is_empty();
-                        (item, ctx, empty_now)
+                        (item, ctx)
                     };
                     let Some((path, key, fid)) = job else {
                         continue;
                     };
                     let decoded = extract_file_icon_pbgra(Path::new(&path));
-                    let inbox_len = {
+                    let (inbox_len, wake_fids) = {
                         let mut ib = lock_unpoisoned(&inbox);
                         ib.push((path, key, decoded, fid));
-                        ib.len()
+                        let len = ib.len();
+                        let fids: HashSet<i32> = ib.iter().map(|(_, _, _, f)| *f).collect();
+                        (len, fids)
                     };
-                    if (is_last_in_batch || inbox_len.is_multiple_of(8))
+                    let remaining = in_flight.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                    let queue_empty = lock_unpoisoned(lock).0.is_empty();
+                    if ((queue_empty && remaining == 0) || inbox_len.is_multiple_of(4))
                         && let Some(ctx) = ctx_opt
                     {
-                        ctx.request_repaint_of(ViewportId::from_hash_of(("desklite_fence", fid)));
+                        for f in wake_fids {
+                            ctx.request_repaint_of(ViewportId::from_hash_of(("desklite_fence", f)));
+                        }
                     }
                 }
             });
         }
     }
 
-    pub fn drain_loaded_icons(&mut self, ctx: &egui::Context) {
+    pub fn drain_loaded_icons(&mut self, ctx: &egui::Context, current_fence_id: Option<i32>) {
         let finished = {
             let mut ib = lock_unpoisoned(&self.icon_inbox);
             if ib.is_empty() {
@@ -918,13 +935,27 @@ impl SharedFenceState {
             }
             std::mem::take(&mut *ib)
         };
-        for (path, key, decoded_opt, _fid) in finished {
+        let mut notify_fids: HashSet<i32> = HashSet::new();
+        for (path, key, decoded_opt, fid) in finished {
             self.pending_icon_keys.remove(&key);
+            notify_fids.insert(fid);
+            if let Some(waiting) = self.pending_icon_fences.remove(&key) {
+                notify_fids.extend(waiting);
+            }
             if let Some(decoded) = decoded_opt {
+                self.failed_icon_keys.remove(&key);
+                self.retried_icon_keys.remove(&key);
                 self.icon_cache.insert_predecoded(&path, decoded.clone());
                 let _ = self.upload_decoded_texture(ctx, key, decoded);
+            } else if self.retried_icon_keys.insert(key.clone()) {
+                // Allow one automatic retry if transient startup COM/Shell contention returned None.
             } else {
                 self.failed_icon_keys.insert(key);
+            }
+        }
+        for target_fid in notify_fids {
+            if Some(target_fid) != current_fence_id {
+                self.request_repaint_fence(ctx, target_fid);
             }
         }
     }
@@ -944,7 +975,7 @@ impl SharedFenceState {
         fence_id: i32,
         items: &[FenceItem],
     ) -> Vec<Option<TextureHandle>> {
-        self.drain_loaded_icons(ctx);
+        self.drain_loaded_icons(ctx, Some(fence_id));
         let mut out = Vec::with_capacity(items.len());
         let mut to_queue: Vec<(String, String, i32)> = Vec::new();
         for it in items {
@@ -952,18 +983,28 @@ impl SharedFenceState {
             if let Some(Some(handle)) = self.textures.get(&key) {
                 out.push(Some(handle.clone()));
             } else if let Some(decoded) = self.icon_cache.get_cached_only(&it.path).cloned() {
+                self.pending_icon_keys.remove(&key);
+                self.pending_icon_fences.remove(&key);
                 let handle = self.upload_decoded_texture(ctx, key, decoded);
                 out.push(Some(handle));
             } else {
-                if !self.pending_icon_keys.contains(&key) && !self.failed_icon_keys.contains(&key) {
-                    self.pending_icon_keys.insert(key.clone());
-                    to_queue.push((it.path.clone(), key, fence_id));
+                if !self.failed_icon_keys.contains(&key) {
+                    self.pending_icon_fences
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(fence_id);
+                    if !self.pending_icon_keys.contains(&key) {
+                        self.pending_icon_keys.insert(key.clone());
+                        to_queue.push((it.path.clone(), key, fence_id));
+                    }
                 }
                 out.push(None);
             }
         }
         if !to_queue.is_empty() {
             self.ensure_icon_workers();
+            self.in_flight_icon_jobs
+                .fetch_add(to_queue.len(), Ordering::AcqRel);
             let (lock, cvar) = &*self.icon_queue;
             let mut guard = lock_unpoisoned(lock);
             guard.1 = Some(ctx.clone());
@@ -973,6 +1014,24 @@ impl SharedFenceState {
             cvar.notify_all();
         }
         out
+    }
+
+    pub fn prewarm_fence_icons(&mut self, ctx: &egui::Context) {
+        self.ensure_icon_workers();
+        let batches: Vec<(i32, Vec<FenceItem>)> = self
+            .config
+            .fences
+            .iter()
+            .filter(|f| !f.collapsed)
+            .map(|f| (f.id, f.items.clone()))
+            .collect();
+        for (fid, items) in batches {
+            let _ = self.resolve_item_textures(ctx, fid, &items);
+        }
+    }
+
+    pub fn update_builder_rect(&mut self, fence_id: i32, rect: Rect, collapsed: bool) {
+        self.builder_rects.insert(fence_id, (rect, collapsed));
     }
 
     pub fn sync_builder_rects_from_config(&mut self) {
@@ -989,6 +1048,10 @@ impl SharedFenceState {
         self.attached_hwnds.retain(|id, _| active_ids.contains(id));
         self.hwnd_to_fence.retain(|_, id| active_ids.contains(id));
         self.builder_rects.retain(|id, _| active_ids.contains(id));
+        for waiting in self.pending_icon_fences.values_mut() {
+            waiting.retain(|id| active_ids.contains(id));
+        }
+        self.pending_icon_fences.retain(|_, waiting| !waiting.is_empty());
         self.selected_items.retain(|id, _| active_ids.contains(id));
         self.selection_anchor.retain(|id, _| active_ids.contains(id));
         self.marquee_drag.retain(|id, _| active_ids.contains(id));
@@ -1548,7 +1611,13 @@ impl SharedFenceState {
                         .iter()
                         .any(|d| normalize_path_key(d) == par_key)
             });
-            if !is_directly_on_desktop(path) && !in_configured_desktop {
+            let key = normalize_path_key(p);
+            let already_on_free_desktop = self
+                .config
+                .active_free_icons()
+                .iter()
+                .any(|ic| normalize_path_key(&ic.id) == key);
+            if !is_directly_on_desktop(path) && !in_configured_desktop && !already_on_free_desktop {
                 continue;
             }
             let item = resolve_dropped_item(Path::new(p), i as i32);
@@ -1756,6 +1825,7 @@ pub fn apply_param_editor_rect(
             .is_some_and(|f| f.collapsed);
         if let Some(f) = guard.config.fence_mut(fence_id) {
             f.rect = final_rect;
+            guard.update_builder_rect(fence_id, final_rect, is_collapsed);
         }
         guard.config.update_active_snapshot_rect(fence_id, final_rect);
         guard
@@ -1856,4 +1926,168 @@ pub fn flush_pending_repaints(shared: &Arc<Mutex<SharedFenceState>>, ctx: &egui:
 
 pub fn trash_files_silent_error(paths: &[String]) -> Result<bool, String> {
     trash_files(paths).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desklite_core::{FenceKind, FenceSpec, ItemKind, MonitorDescriptor};
+
+    fn test_state(fences: Vec<FenceSpec>) -> SharedFenceState {
+        let mut cfg = NativeLayoutConfig {
+            fences,
+            ..Default::default()
+        };
+        let topo = DisplayTopology::try_from_monitors(vec![MonitorDescriptor {
+            device_key: "M0".to_string(),
+            friendly_name: "Primary".to_string(),
+            rect: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1040),
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        }])
+        .expect("topology");
+        let _ = cfg.apply_topology(&topo, (72, 72));
+        let cache = IconCache::new().expect("icon cache");
+        SharedFenceState::new(cfg, topo, cache)
+    }
+
+    #[test]
+    fn drain_loaded_icons_wakes_all_waiting_fences_across_batches() {
+        let f1 = FenceSpec {
+            id: 1,
+            name: "One".into(),
+            kind: FenceKind::IconGrid,
+            rect: Rect::new(20, 20, 320, 320),
+            collapsed: false,
+            locked: false,
+            role: Some(FenceRole::DesktopBucket),
+            portal_dir: None,
+            backdrop_alpha: 115,
+            layout_override: None,
+            items: vec![],
+        };
+        let f2 = FenceSpec {
+            id: 2,
+            name: "Two".into(),
+            kind: FenceKind::IconGrid,
+            rect: Rect::new(360, 20, 660, 320),
+            collapsed: false,
+            locked: false,
+            role: Some(FenceRole::DesktopBucket),
+            portal_dir: None,
+            backdrop_alpha: 115,
+            layout_override: None,
+            items: vec![],
+        };
+        let mut st = test_state(vec![f1, f2]);
+        let shared_path = r"C:\NonExistent\SharedItem.lnk".to_string();
+        let fence2_only_path = r"C:\NonExistent\FenceTwoOnly.lnk".to_string();
+        let items_f1 = vec![FenceItem {
+            display_name: "Shared".into(),
+            order: 0,
+            kind: ItemKind::Shortcut,
+            path: shared_path.clone(),
+        }];
+        let items_f2 = vec![
+            FenceItem {
+                display_name: "Shared".into(),
+                order: 0,
+                kind: ItemKind::Shortcut,
+                path: shared_path.clone(),
+            },
+            FenceItem {
+                display_name: "FenceTwoOnly".into(),
+                order: 1,
+                kind: ItemKind::Shortcut,
+                path: fence2_only_path.clone(),
+            },
+        ];
+
+        let ctx = egui::Context::default();
+        // Prevent worker race by marking workers started before resolve_item_textures queues items.
+        st.icon_workers_started = true;
+        let _ = st.resolve_item_textures(&ctx, 1, &items_f1);
+        let _ = st.resolve_item_textures(&ctx, 2, &items_f2);
+
+        let shared_key = shared_path.to_ascii_lowercase();
+        let waiting = st
+            .pending_icon_fences
+            .get(&shared_key)
+            .expect("both fences registered");
+        assert!(waiting.contains(&1));
+        assert!(waiting.contains(&2));
+
+        let repainted: Arc<Mutex<Vec<ViewportId>>> = Arc::new(Mutex::new(Vec::new()));
+        let repainted_cb = Arc::clone(&repainted);
+        ctx.set_repaint_observer(move |info| {
+            lock_unpoisoned(&repainted_cb).push(info.viewport_id);
+        });
+
+        let dummy_icon = DecodedIcon {
+            width: 2,
+            height: 2,
+            pbgra: vec![255; 16],
+        };
+        {
+            let mut ib = lock_unpoisoned(&st.icon_inbox);
+            ib.push((shared_path, shared_key, Some(dummy_icon.clone()), 1));
+            ib.push((
+                fence2_only_path.clone(),
+                fence2_only_path.to_ascii_lowercase(),
+                Some(dummy_icon),
+                2,
+            ));
+        }
+        // Draining from fence 1's frame must still request repaint for fence 2!
+        st.drain_loaded_icons(&ctx, Some(1));
+
+        let seen = lock_unpoisoned(&repainted);
+        assert!(seen.contains(&ViewportId::from_hash_of(("desklite_fence", 2))));
+        assert!(!seen.contains(&ViewportId::from_hash_of(("desklite_fence", 1))));
+        assert!(st.pending_icon_fences.is_empty());
+    }
+
+    #[test]
+    fn update_builder_rect_keeps_builder_rects_synced() {
+        let f1 = FenceSpec {
+            id: 7,
+            name: "Sync".into(),
+            kind: FenceKind::IconGrid,
+            rect: Rect::new(40, 40, 340, 340),
+            collapsed: false,
+            locked: false,
+            role: Some(FenceRole::DesktopBucket),
+            portal_dir: None,
+            backdrop_alpha: 115,
+            layout_override: None,
+            items: vec![],
+        };
+        let mut st = test_state(vec![f1]);
+        let moved = Rect::new(1200, 120, 1500, 420);
+        st.update_builder_rect(7, moved, true);
+        assert_eq!(st.builder_rects.get(&7), Some(&(moved, true)));
+    }
+
+    #[test]
+    fn place_released_icons_updates_existing_virtual_shell_icon() {
+        let mut st = test_state(vec![]);
+        let clsid = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string();
+        let snap_key = st.config.active_topology.clone().unwrap();
+        st.config.snapshots.get_mut(&snap_key).unwrap().free_icons = vec![DesktopIconPos {
+            id: clsid.clone(),
+            display_name: "此电脑".into(),
+            pos: Point { x: 20, y: 20 },
+        }];
+
+        st.place_released_icons_on_free_desktop(std::slice::from_ref(&clsid), Some((500, 400)));
+        let updated = st
+            .config
+            .active_free_icons()
+            .iter()
+            .find(|ic| ic.id == clsid)
+            .expect("virtual shell icon remains on free desktop");
+        assert_ne!(updated.pos, Point { x: 20, y: 20 });
+    }
 }

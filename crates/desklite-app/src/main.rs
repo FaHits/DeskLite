@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -104,9 +104,8 @@ const WM_APP_REFRESH_FREE_DESKTOP: u32 = WM_APP + 29;
 const WM_APP_EXTERNAL_FOREGROUND: u32 = WM_APP + 30;
 const WM_APP_REASSERT_DESKTOP_Z: u32 = WM_APP + 31;
 const WM_APP_SHOW_FENCE_ITEM_MENU: u32 = WM_APP + 32;
-const WM_APP_FAST_FREE_MENU: u32 = WM_APP + 33;
+const WM_APP_FAST_FREE_EVENT: u32 = WM_APP + 33;
 const WM_APP_PREFETCH_SHELL_MENU: u32 = WM_APP + 34;
-const WM_APP_FAST_FREE_DRAG: u32 = WM_APP + 35;
 
 const TRAY_CMD_NEW_BLANK: u32 = 1001;
 const TRAY_CMD_OPEN_SETTINGS: u32 = 1002;
@@ -449,12 +448,50 @@ fn begin_free_inline_rename(
     cur_name: String,
     rect: Rect,
 ) {
-    let free_hwnd = ctrl.hwnd();
-    if free_hwnd != 0 {
-        allow_foreground_self();
-        focus_window_now(free_hwnd);
-    }
+    allow_foreground_self();
     ctrl.begin_inline_rename(path, cur_name, rect);
+}
+
+fn apply_toggle_hide_all_fences(
+    layout_path: &Path,
+    shared: &Arc<Mutex<SharedFenceState>>,
+    free_desktop_ctrl: &Arc<Mutex<Option<FreeDesktopController>>>,
+    ctx: &egui::Context,
+) {
+    let (now_hidden, fence_ids, snapshot) = {
+        let mut guard = lock_unpoisoned(shared);
+        guard.config.hide_all_fences = !guard.config.hide_all_fences;
+        guard.dirty_layout = true;
+        let now_hidden = guard.config.hide_all_fences;
+        if !now_hidden {
+            let targets: Vec<(i32, isize)> = guard
+                .attached_hwnds
+                .iter()
+                .map(|(&fid, &h)| (fid, h))
+                .collect();
+            for (fid, hwnd) in targets {
+                set_window_cloaked(hwnd, true);
+                guard.pending_reveal_fences.insert(fid, 2);
+            }
+        }
+        let ids: Vec<i32> = guard.config.fences.iter().map(|f| f.id).collect();
+        guard.pending_repaint_free_desktop = false;
+        let snap = build_free_desktop_snapshot(&guard);
+        (now_hidden, ids, snap)
+    };
+
+    if let Some(ctrl) = lock_unpoisoned(free_desktop_ctrl).as_ref().cloned() {
+        ctrl.update_snapshot(snapshot);
+    }
+    save_shared_now(layout_path, shared, "toggle_hide_all_fences");
+    if !now_hidden {
+        let guard = lock_unpoisoned(shared);
+        for fid in fence_ids {
+            guard.request_repaint_fence(ctx, fid);
+        }
+    }
+    post_reassert_all_fences_z();
+    ctx.request_repaint_of(ViewportId::ROOT);
 }
 
 fn launch_free_item_async(
@@ -587,8 +624,7 @@ struct HelperState {
     free_desktop_ctrl: Arc<Mutex<Option<FreeDesktopController>>>,
     free_icon_menu_paths: Arc<Mutex<Vec<String>>>,
     fence_item_menu_req: Arc<Mutex<FenceItemMenuReq>>,
-    fast_free_menu_event: Arc<Mutex<Option<FreeDesktopEvent>>>,
-    fast_free_drag_event: Arc<Mutex<Option<FreeDesktopEvent>>>,
+    fast_free_events: Arc<Mutex<VecDeque<FreeDesktopEvent>>>,
     prefetch_menu_req: Arc<Mutex<PrefetchMenuReq>>,
     tx: Sender<BgEvent>,
     egui_ctx: egui::Context,
@@ -684,6 +720,14 @@ impl HelperState {
                     screen_y,
                 } => {
                     self.show_free_icon_menu(paths, screen_x, screen_y);
+                }
+                FenceCommand::ToggleHideAllFences => {
+                    apply_toggle_hide_all_fences(
+                        &self.layout_path,
+                        &self.shared,
+                        &self.free_desktop_ctrl,
+                        &self.egui_ctx,
+                    );
                 }
                 other => remaining_cmds.push(other),
             }
@@ -1769,14 +1813,12 @@ unsafe extern "system" fn helper_wnd_proc(
             st.egui_ctx.request_repaint_of(ViewportId::ROOT);
             LRESULT(0)
         }
-        WM_APP_FAST_FREE_MENU => {
-            if let Some(ev) = lock_unpoisoned(&st.fast_free_menu_event).take() {
-                st.dispatch_fast_free_event(ev);
-            }
-            LRESULT(0)
-        }
-        WM_APP_FAST_FREE_DRAG => {
-            if let Some(ev) = lock_unpoisoned(&st.fast_free_drag_event).take() {
+        WM_APP_FAST_FREE_EVENT => {
+            let events: Vec<FreeDesktopEvent> = {
+                let mut q = lock_unpoisoned(&st.fast_free_events);
+                q.drain(..).collect()
+            };
+            for ev in events {
                 st.dispatch_fast_free_event(ev);
             }
             LRESULT(0)
@@ -1816,6 +1858,9 @@ unsafe extern "system" fn helper_wnd_proc(
                 && let Some(ctrl) = lock_unpoisoned(&st.free_desktop_ctrl).as_ref().cloned()
             {
                 ctrl.update_snapshot(snap);
+            }
+            if changed {
+                save_shared_now(&st.layout_path, &st.shared, "drag_done");
             }
             if changed || !fids.is_empty() {
                 st.egui_ctx.request_repaint_of(ViewportId::ROOT);
@@ -2043,8 +2088,7 @@ fn spawn_win32_helper(
     free_desktop_ctrl: Arc<Mutex<Option<FreeDesktopController>>>,
     free_icon_menu_paths: Arc<Mutex<Vec<String>>>,
     fence_item_menu_req: Arc<Mutex<FenceItemMenuReq>>,
-    fast_free_menu_event: Arc<Mutex<Option<FreeDesktopEvent>>>,
-    fast_free_drag_event: Arc<Mutex<Option<FreeDesktopEvent>>>,
+    fast_free_events: Arc<Mutex<VecDeque<FreeDesktopEvent>>>,
     prefetch_menu_req: Arc<Mutex<PrefetchMenuReq>>,
     tx: Sender<BgEvent>,
     egui_ctx: egui::Context,
@@ -2096,8 +2140,7 @@ fn spawn_win32_helper(
             free_desktop_ctrl,
             free_icon_menu_paths,
             fence_item_menu_req,
-            fast_free_menu_event,
-            fast_free_drag_event,
+            fast_free_events,
             prefetch_menu_req,
             tx,
             egui_ctx,
@@ -2144,6 +2187,7 @@ struct DeskLiteEguiApp {
     shared: Arc<Mutex<SharedFenceState>>,
     watchdog: Arc<Option<DesktopWatchdogGuard>>,
     free_desktop_ctrl: FreeDesktopController,
+    free_desktop_ctrl_slot: Arc<Mutex<Option<FreeDesktopController>>>,
     free_desktop_rx: Receiver<FreeDesktopEvent>,
     free_icon_menu_paths: Arc<Mutex<Vec<String>>>,
     fence_item_menu_req: Arc<Mutex<FenceItemMenuReq>>,
@@ -2374,23 +2418,12 @@ impl DeskLiteEguiApp {
     }
 
     fn toggle_hide_all_fences(&self, ctx: &egui::Context) {
-        let (now_hidden, fence_ids) = {
-            let mut guard = lock_unpoisoned(&self.shared);
-            guard.config.hide_all_fences = !guard.config.hide_all_fences;
-            guard.dirty_layout = true;
-            let ids: Vec<i32> = guard.config.fences.iter().map(|f| f.id).collect();
-            (guard.config.hide_all_fences, ids)
-        };
-        self.push_free_desktop_snapshot();
-        if !now_hidden {
-            let guard = lock_unpoisoned(&self.shared);
-            for fid in fence_ids {
-                guard.request_repaint_fence(ctx, fid);
-            }
-            drop(guard);
-            post_reassert_all_fences_z();
-        }
-        ctx.request_repaint_of(ViewportId::ROOT);
+        apply_toggle_hide_all_fences(
+            &self.layout_path,
+            &self.shared,
+            &self.free_desktop_ctrl_slot,
+            ctx,
+        );
     }
 
     fn drain_events_and_commands(&mut self, ctx: &egui::Context) -> bool {
@@ -2448,7 +2481,6 @@ impl DeskLiteEguiApp {
                 }
                 BgEvent::ToggleHideAllFences => {
                     self.toggle_hide_all_fences(ctx);
-                    needs_save = true;
                 }
                 BgEvent::BindPortalResult(fid, dir) => {
                     if is_desktop_dir_path(Path::new(&dir)) {
@@ -2662,7 +2694,6 @@ impl DeskLiteEguiApp {
                 }
                 FenceCommand::ToggleHideAllFences => {
                     self.toggle_hide_all_fences(ctx);
-                    needs_save = true;
                     needs_free_snapshot = false;
                 }
                 FenceCommand::ShowFenceMenu {
@@ -2800,15 +2831,7 @@ impl eframe::App for DeskLiteEguiApp {
 
         let ctx = ui.ctx().clone();
 
-        let (
-            fences,
-            builder_rects,
-            topology,
-            hide_all_fences,
-            attached_fences,
-            pending_reveal,
-            inspector_meta,
-        ) = {
+        let (fences, builder_rects, topology, hide_all_fences, inspector_meta) = {
             let guard = lock_unpoisoned(&self.shared);
             let insp = if guard.inspector_spawned {
                 guard.inspector.as_ref().map(|ins| {
@@ -2846,8 +2869,6 @@ impl eframe::App for DeskLiteEguiApp {
                 guard.builder_rects.clone(),
                 guard.topology.clone(),
                 guard.config.hide_all_fences,
-                guard.attached_hwnds.keys().copied().collect::<HashSet<i32>>(),
-                guard.pending_reveal_fences.keys().copied().collect::<HashSet<i32>>(),
                 insp,
             )
         };
@@ -2870,12 +2891,7 @@ impl eframe::App for DeskLiteEguiApp {
             } else {
                 (brect.height().max(MIN_FENCE_HEIGHT) as f32) / mon_scale
             };
-            let wait_reveal = !attached_fences.contains(&fid) || pending_reveal.contains(&fid);
-            let init_pos = if wait_reveal {
-                Pos2::new(-32000.0, -32000.0)
-            } else {
-                Pos2::new(brect.left as f32 / mon_scale, brect.top as f32 / mon_scale)
-            };
+            let init_pos = Pos2::new(brect.left as f32 / mon_scale, brect.top as f32 / mon_scale);
             let vb = ViewportBuilder::default()
                 .with_title(format!("DeskLite#{fid}"))
                 .with_decorations(false)
@@ -2901,6 +2917,7 @@ impl eframe::App for DeskLiteEguiApp {
 
         if self.prev_hide_all_fences != hide_all_fences {
             if self.prev_hide_all_fences && !hide_all_fences {
+                let mut any_fallback = false;
                 let mut guard = lock_unpoisoned(&self.shared);
                 let targets: Vec<(i32, isize)> = guard
                     .attached_hwnds
@@ -2908,14 +2925,23 @@ impl eframe::App for DeskLiteEguiApp {
                     .map(|(&fid, &h)| (fid, h))
                     .collect();
                 for (fid, hwnd) in targets {
-                    set_window_cloaked(hwnd, true);
-                    guard.pending_reveal_fences.insert(fid, 1);
-                    guard.request_repaint_fence(&ctx, fid);
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        guard.pending_reveal_fences.entry(fid)
+                    {
+                        set_window_cloaked(hwnd, true);
+                        e.insert(2);
+                        guard.request_repaint_fence(&ctx, fid);
+                        any_fallback = true;
+                    }
                 }
                 drop(guard);
-                post_reassert_all_fences_z();
+                if any_fallback {
+                    post_reassert_all_fences_z();
+                    self.push_free_desktop_snapshot();
+                }
+            } else {
+                self.push_free_desktop_snapshot();
             }
-            self.push_free_desktop_snapshot();
             self.prev_hide_all_fences = hide_all_fences;
         }
 
@@ -3001,8 +3027,7 @@ fn main() {
     let free_desktop_ctrl_slot = Arc::new(Mutex::new(None));
     let free_icon_menu_paths = Arc::new(Mutex::new(Vec::new()));
     let fence_item_menu_req = Arc::new(Mutex::new(None));
-    let fast_free_menu_event = Arc::new(Mutex::new(None));
-    let fast_free_drag_event = Arc::new(Mutex::new(None));
+    let fast_free_events = Arc::new(Mutex::new(VecDeque::new()));
     let prefetch_menu_req = Arc::new(Mutex::new(None));
     let (tx, rx) = mpsc::channel();
 
@@ -3017,7 +3042,7 @@ fn main() {
         clipboard_shortcuts: false,
         ..Default::default()
     };
-    native_options.glow_options.vsync = true;
+    native_options.glow_options.vsync = false;
 
     let watchdog_for_app = Arc::clone(&watchdog_guard);
     let _ = eframe::run_native(
@@ -3026,6 +3051,7 @@ fn main() {
         Box::new(move |cc| {
             install_chinese_fonts(&cc.egui_ctx);
             configure_egui_theme(&cc.egui_ctx);
+            lock_unpoisoned(&shared).prewarm_fence_icons(&cc.egui_ctx);
             let helper_hwnd = spawn_win32_helper(
                 layout_path.clone(),
                 Arc::clone(&shared),
@@ -3033,8 +3059,7 @@ fn main() {
                 Arc::clone(&free_desktop_ctrl_slot),
                 Arc::clone(&free_icon_menu_paths),
                 Arc::clone(&fence_item_menu_req),
-                Arc::clone(&fast_free_menu_event),
-                Arc::clone(&fast_free_drag_event),
+                Arc::clone(&fast_free_events),
                 Arc::clone(&prefetch_menu_req),
                 tx.clone(),
                 cc.egui_ctx.clone(),
@@ -3061,15 +3086,10 @@ fn main() {
                     }
                 };
             {
-                free_desktop_ctrl.set_fast_menu_target(
+                free_desktop_ctrl.set_fast_event_target(
                     helper_hwnd,
-                    WM_APP_FAST_FREE_MENU,
-                    Arc::clone(&fast_free_menu_event),
-                );
-                free_desktop_ctrl.set_fast_drag_target(
-                    helper_hwnd,
-                    WM_APP_FAST_FREE_DRAG,
-                    Arc::clone(&fast_free_drag_event),
+                    WM_APP_FAST_FREE_EVENT,
+                    Arc::clone(&fast_free_events),
                 );
                 *lock_unpoisoned(&free_desktop_ctrl_slot) = Some(free_desktop_ctrl.clone());
             }
@@ -3161,6 +3181,7 @@ fn main() {
                 shared,
                 watchdog: watchdog_for_app,
                 free_desktop_ctrl,
+                free_desktop_ctrl_slot,
                 free_desktop_rx,
                 free_icon_menu_paths,
                 fence_item_menu_req,

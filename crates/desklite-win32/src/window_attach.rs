@@ -32,10 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetDesktopWindow, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, HCBT_CREATEWND, HHOOK, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
-    OBJID_WINDOW, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, STYLESTRUCT, SW_HIDE,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
-    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, OBJID_WINDOW,
+    PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, STYLESTRUCT, SW_HIDE, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WINDOWPOS,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
     WM_CREATE, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN,
@@ -284,25 +283,33 @@ pub fn set_window_rect_no_z(raw_hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
     };
 }
 
+static ANIM_CLIPPED_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+
+fn anim_clipped_hwnds() -> &'static Mutex<HashSet<isize>> {
+    ANIM_CLIPPED_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 /// Restricts a fence HWND to `[0, width) x [0, height)` during drawer animations and
-/// disables DWM corner shadow so unrendered lower regions stay 100% invisible.
+/// disables DWM corner shadow once on clip entry so unrendered lower regions stay 100% invisible.
 pub fn set_window_clip_rect(raw_hwnd: isize, width: i32, height: i32) {
     if raw_hwnd == 0 {
         return;
     }
     let hwnd = HWND(raw_hwnd as *mut _);
-    let corner = DWMWCP_DONOTROUND;
-    let _ = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const corner).cast(),
-            size_of::<i32>() as u32,
-        )
-    };
+    if lock_unpoisoned(anim_clipped_hwnds()).insert(raw_hwnd) {
+        let corner = DWMWCP_DONOTROUND;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner).cast(),
+                size_of::<i32>() as u32,
+            )
+        };
+    }
     let hrgn = unsafe { CreateRectRgn(0, 0, width.max(1), height.max(1)) };
     if !hrgn.is_invalid() {
-        let ok = unsafe { SetWindowRgn(hwnd, Some(hrgn), true) };
+        let ok = unsafe { SetWindowRgn(hwnd, Some(hrgn), false) };
         if ok == 0 {
             unsafe {
                 let _ = DeleteObject(hrgn.into());
@@ -316,6 +323,7 @@ pub fn clear_window_clip_rect(raw_hwnd: isize) {
     if raw_hwnd == 0 {
         return;
     }
+    lock_unpoisoned(anim_clipped_hwnds()).remove(&raw_hwnd);
     let hwnd = HWND(raw_hwnd as *mut _);
     let _ = unsafe { SetWindowRgn(hwnd, None, true) };
     let corner = DWMWCP_ROUND;
@@ -704,6 +712,20 @@ unsafe fn is_desktop_shell_class(hwnd: HWND) -> bool {
     matches!(cls.as_str(), "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32")
 }
 
+unsafe fn is_desklite_popup_or_ghost(hwnd: HWND) -> bool {
+    let raw = hwnd.0 as isize;
+    if raw != 0 && raw == rename_popup_hwnd() {
+        return true;
+    }
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    let cls = String::from_utf16_lossy(&buf[..len]);
+    matches!(
+        cls.as_str(),
+        "DeskLiteFreeRenamePopupWnd" | "DeskLiteDragGhostWnd"
+    )
+}
+
 /// Detects Wallpaper Engine renderer/host windows (`wallpaper32.exe` / `wallpaper64.exe`) so
 /// DeskLite does not treat live wallpaper host windows as external apps and sink behind them.
 unsafe fn is_wallpaper_host_window(hwnd: HWND) -> bool {
@@ -749,6 +771,7 @@ unsafe fn classify_visible_app_window(hwnd: HWND) -> bool {
         return false;
     }
     if unsafe { is_desktop_shell_class(hwnd) }
+        || unsafe { is_desklite_popup_or_ghost(hwnd) }
         || unsafe { is_wallpaper_host_window(hwnd) }
         || unsafe { is_window_cloaked(hwnd) }
     {
@@ -1092,19 +1115,49 @@ pub fn reassert_desktop_z_order_sync() {
         }
     }
 
-    let candidate_anchors: Vec<isize> = analysis
+    let mut candidate_anchors: Vec<isize> = analysis
         .visible_apps_bottom_up
         .iter()
         .filter(|&&h| unsafe { IsWindow(Some(h)).as_bool() })
         .map(|h| h.0 as isize)
         .collect();
-    let fallback_anchor = HWND_NOTOPMOST.0 as isize;
     let chain_hwnds: Vec<isize> = analysis
         .chain
         .iter()
         .copied()
         .filter(|&raw| unsafe { IsWindow(Some(HWND(raw as *mut _))).as_bool() })
         .collect();
+    if candidate_anchors.is_empty() {
+        let chain_set: HashSet<isize> = chain_hwnds.iter().copied().collect();
+        let free_raw = free_desktop_hwnd();
+        let insp_raw = inspector_hwnd();
+        let mut cur = HWND(analysis.live_owner as *mut _);
+        for _ in 0..128 {
+            let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
+                break;
+            };
+            if prev.is_invalid() {
+                break;
+            }
+            let raw = prev.0 as isize;
+            let ex = unsafe { GetWindowLongPtrW(prev, GWL_EXSTYLE) } as u32;
+            let is_ours = chain_set.contains(&raw)
+                || raw == free_raw
+                || raw == insp_raw
+                || unsafe { is_desklite_popup_or_ghost(prev) };
+            if !is_ours
+                && (ex & WS_EX_TOPMOST.0) == 0
+                && unsafe { IsWindowVisible(prev).as_bool() }
+                && !unsafe { is_desktop_shell_class(prev) }
+                && !unsafe { is_wallpaper_host_window(prev) }
+            {
+                candidate_anchors.push(raw);
+                break;
+            }
+            cur = prev;
+        }
+    }
+    let fallback_anchor = HWND_BOTTOM.0 as isize;
 
     apply_z_chain_with_anchors(
         &chain_hwnds,
@@ -1246,9 +1299,9 @@ unsafe fn find_desktop_layer_anchor(
     if is_free {
         last_bucket_fence
             .or(last_visible_app)
-            .unwrap_or(HWND_NOTOPMOST)
+            .unwrap_or(HWND_BOTTOM)
     } else {
-        last_visible_app.unwrap_or(HWND_NOTOPMOST)
+        last_visible_app.unwrap_or(HWND_BOTTOM)
     }
 }
 
@@ -1331,7 +1384,7 @@ unsafe extern "system" fn desktop_z_win_event_proc(
         let raw = hwnd.0 as isize;
         let is_ours = is_free_desktop_hwnd(raw)
             || raw == inspector_hwnd()
-            || raw == rename_popup_hwnd()
+            || unsafe { is_desklite_popup_or_ghost(hwnd) }
             || lock_unpoisoned(orig_procs()).contains_key(&raw);
         if !is_ours && !is_popup_menu_hwnd(raw) {
             let notify_hwnd = EXTERNAL_FG_NOTIFY_HWND.load(std::sync::atomic::Ordering::Acquire);
@@ -1378,7 +1431,7 @@ unsafe extern "system" fn desktop_z_win_event_proc(
         let raw = hwnd.0 as isize;
         let is_ours = is_free_desktop_hwnd(raw)
             || raw == inspector_hwnd()
-            || raw == rename_popup_hwnd()
+            || unsafe { is_desklite_popup_or_ghost(hwnd) }
             || lock_unpoisoned(orig_procs()).contains_key(&raw);
         if is_ours || is_popup_menu_hwnd(raw) {
             return;
@@ -1703,10 +1756,8 @@ unsafe extern "system" fn bottom_subclass_proc(
         }
         return LRESULT(1);
     }
-    if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
-        if !is_free {
-            promote_fence_above_siblings(hwnd.0 as isize);
-        }
+    if !is_free && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
+        promote_fence_above_siblings(hwnd.0 as isize);
         unsafe {
             if GetForegroundWindow() != hwnd {
                 let _ = SetForegroundWindow(hwnd);
@@ -1760,7 +1811,7 @@ unsafe extern "system" fn bottom_subclass_proc(
                 if is_in_size_move() {
                     wp.flags |= SWP_NOZORDER;
                     if wants_top {
-                        wp.hwndInsertAfter = HWND_NOTOPMOST;
+                        wp.hwndInsertAfter = HWND_BOTTOM;
                     }
                     DEFERRED_Z_AFTER_SIZEMOVE.store(true, std::sync::atomic::Ordering::Release);
                 } else {
@@ -1785,7 +1836,7 @@ unsafe extern "system" fn bottom_subclass_proc(
                         } else {
                             wp.flags |= SWP_NOZORDER;
                             if wants_top {
-                                wp.hwndInsertAfter = HWND_NOTOPMOST;
+                                wp.hwndInsertAfter = HWND_BOTTOM;
                             }
                         }
                         post_reassert_all_fences_z();
@@ -1822,6 +1873,7 @@ unsafe extern "system" fn bottom_subclass_proc(
             }
         }
         lock_unpoisoned(locked_hwnds()).remove(&raw);
+        lock_unpoisoned(anim_clipped_hwnds()).remove(&raw);
         lock_unpoisoned(pending_hotkeys()).retain(|(h, _)| *h != raw);
         lock_unpoisoned(pending_cloak_hwnds()).remove(&raw);
         lock_unpoisoned(orig_procs()).remove(&raw);
@@ -2243,14 +2295,19 @@ mod tests {
 
     #[test]
     fn apply_z_chain_skips_failing_anchors_and_never_promotes_on_err() {
-        let fallback = HWND_NOTOPMOST.0 as isize;
+        use windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST;
+
+        let fallback = HWND_BOTTOM.0 as isize;
+        let notopmost = HWND_NOTOPMOST.0 as isize;
         let top = HWND_TOP.0 as isize;
+        assert_ne!(fallback, notopmost);
         let mut placements: Vec<(isize, isize)> = Vec::new();
         // Candidate 500 fails; candidate 501 succeeds. Fence 102 fails once; fence 103 must
         // still attach after fence 101 (never advancing prev to failed 102).
         apply_z_chain_with_anchors(&[101, 102, 103, 200], &[500, 501], fallback, |w, anchor| {
             placements.push((w, anchor));
             assert_ne!(anchor, top);
+            assert_ne!(anchor, notopmost);
             anchor != 500 && w != 102
         });
         assert_eq!(
@@ -2262,6 +2319,7 @@ mod tests {
         apply_z_chain_with_anchors(&[101, 200], &[], fallback, |w, anchor| {
             empty_placements.push((w, anchor));
             assert_ne!(anchor, top);
+            assert_ne!(anchor, notopmost);
             true
         });
         assert_eq!(empty_placements, vec![(101, fallback), (200, 101)]);

@@ -34,14 +34,15 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_WRITE,
 };
 use windows::Win32::UI::Controls::{LVHITTESTINFO, LVM_HITTEST};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{
     CLSID_DragDropHelper, DROPFILES, DSH_ALLOWDROPDESCRIPTIONTEXT, DragQueryFileW, HDROP,
     IDragSourceHelper2, SHDRAGIMAGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetWindowThreadProcessId, PostMessageW,
-    SendMessageW, WindowFromPoint,
+    DispatchMessageW, GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetCursorPos,
+    GetSystemMetrics, GetWindow, GetWindowThreadProcessId, MSG, PM_REMOVE, PeekMessageW,
+    PostMessageW, SM_SWAPBUTTON, SendMessageW, TranslateMessage, WindowFromPoint,
 };
 use windows::core::{BOOL, HRESULT, Ref, Result as WinResult, implement, w};
 
@@ -464,7 +465,12 @@ fn hit_listview_item_index(lv: HWND, screen_pt: POINT) -> i32 {
 }
 
 fn is_primary_mouse_down_async() -> bool {
-    (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0
+    let vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        VK_RBUTTON.0 as i32
+    } else {
+        VK_LBUTTON.0 as i32
+    };
+    (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
 }
 
 fn match_hwnd_in_slice(hit: HWND, root: HWND, candidates: &[isize]) -> Option<isize> {
@@ -477,6 +483,36 @@ fn match_hwnd_in_slice(hit: HWND, root: HWND, candidates: &[isize]) -> Option<is
         return Some(root_raw);
     }
     None
+}
+
+fn is_shell_desktop_window_or_owner(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let cls = window_class_name(hwnd);
+    if matches!(cls.as_str(), "Progman" | "WorkerW") {
+        return true;
+    }
+    if let Ok(owner) = unsafe { GetWindow(hwnd, GW_OWNER) }
+        && !owner.is_invalid()
+    {
+        let owner_cls = window_class_name(owner);
+        if matches!(owner_cls.as_str(), "Progman" | "WorkerW") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_desklite_managed_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let raw = hwnd.0 as isize;
+    raw == crate::window_attach::free_desktop_hwnd()
+        || raw == crate::window_attach::inspector_hwnd()
+        || raw == crate::window_attach::rename_popup_hwnd()
+        || crate::window_attach::all_fence_hwnds().contains(&raw)
 }
 
 fn is_native_desktop_window(hit: HWND, root: HWND, pt: POINT) -> bool {
@@ -493,11 +529,16 @@ fn is_native_desktop_window(hit: HWND, root: HWND, pt: POINT) -> bool {
 
     let hit_cls = window_class_name(hit);
     let root_cls = window_class_name(root);
-    matches!(root_cls.as_str(), "Progman" | "WorkerW")
-        && matches!(
-            hit_cls.as_str(),
-            "SysListView32" | "SHELLDLL_DefView" | "WorkerW" | "Progman"
-        )
+    if matches!(root_cls.as_str(), "Progman" | "WorkerW") {
+        if hit_cls == "SysListView32" {
+            return hit_listview_item_index(hit, pt) < 0;
+        }
+        return true;
+    }
+    is_shell_desktop_window_or_owner(root)
+        && !is_desklite_managed_window(hit)
+        && !is_desklite_managed_window(root)
+        && (hit_cls != "SysListView32" || hit_listview_item_index(hit, pt) < 0)
 }
 
 fn is_desktop_point(pt: POINT, fence_hwnds: &[isize]) -> bool {
@@ -650,6 +691,12 @@ pub fn start_file_drag_out_async(
         .spawn(move || {
             let _active_guard = active_guard;
             let outcome = unsafe {
+                // Initialize STA COM + OLE up front on this dedicated worker thread so DragGhost
+                // icon extraction (WIC / Shell) and any fallback OLE DoDragDrop share one balanced
+                // apartment lifetime without nested uninitialization mismatches.
+                let ole_ok = OleInitialize(None).is_ok();
+                let _ole_guard = OleGuard(ole_ok);
+
                 // Phase 1: Pure internal cursor tracking while the cursor stays over DeskLite
                 // windows or the desktop. This avoids calling OLE DoDragDrop on a background
                 // STA thread while hovering same-process winit IDropTarget windows (which would
@@ -661,10 +708,17 @@ pub fn start_file_drag_out_async(
                 } else {
                     None
                 };
+                let ghost_hwnd = ghost.as_ref().map(|g| g.hwnd()).unwrap_or(0);
 
                 let mut enter_external_ole = false;
+                let mut external_hit_streak: u8 = 0;
                 let mut internal_outcome: Option<DragTargetOutcome> = None;
                 loop {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                     let esc_down = (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0;
                     if esc_down {
                         internal_outcome = Some(DragTargetOutcome::Cancelled);
@@ -682,17 +736,21 @@ pub fn start_file_drag_out_async(
                     } else {
                         HWND::default()
                     };
-                    let hit_bucket = if !hit.is_invalid() {
+                    let hit_ghost = !hit.is_invalid()
+                        && ghost_hwnd != 0
+                        && (hit.0 as isize == ghost_hwnd || root.0 as isize == ghost_hwnd);
+                    let hit_bucket = if !hit.is_invalid() && !hit_ghost {
                         match_hwnd_in_slice(hit, root, &req.bucket_hwnds)
                     } else {
                         None
                     };
                     let hit_free = !hit.is_invalid()
+                        && !hit_ghost
                         && req.free_desktop_hwnd != 0
                         && (hit.0 as isize == req.free_desktop_hwnd
                             || root.0 as isize == req.free_desktop_hwnd);
                     let hit_native_desktop =
-                        !hit.is_invalid() && is_native_desktop_window(hit, root, pt);
+                        !hit.is_invalid() && !hit_ghost && is_native_desktop_window(hit, root, pt);
 
                     if !is_primary_mouse_down_async() {
                         if let Some(target_hwnd) = hit_bucket {
@@ -701,7 +759,7 @@ pub fn start_file_drag_out_async(
                                 screen_x: pt.x,
                                 screen_y: pt.y,
                             });
-                        } else if hit_free || hit_native_desktop {
+                        } else if hit_free || hit_native_desktop || hit_ghost {
                             internal_outcome = Some(DragTargetOutcome::DroppedOnFreeDesktop {
                                 screen_x: pt.x,
                                 screen_y: pt.y,
@@ -712,10 +770,19 @@ pub fn start_file_drag_out_async(
                         break;
                     }
 
-                    if !hit.is_invalid() && hit_bucket.is_none() && !hit_free && !hit_native_desktop
+                    if !hit.is_invalid()
+                        && !hit_ghost
+                        && hit_bucket.is_none()
+                        && !hit_free
+                        && !hit_native_desktop
                     {
-                        enter_external_ole = true;
-                        break;
+                        external_hit_streak = external_hit_streak.saturating_add(1);
+                        if external_hit_streak >= 3 {
+                            enter_external_ole = true;
+                            break;
+                        }
+                    } else {
+                        external_hit_streak = 0;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(12));
                 }
@@ -726,8 +793,6 @@ pub fn start_file_drag_out_async(
                 if let Some(done) = internal_outcome {
                     done
                 } else if enter_external_ole {
-                    let ole_ok = OleInitialize(None).is_ok();
-                    let _ole_guard = OleGuard(ole_ok);
                     let data_obj: IDataObject = FileDropDataObject::new(req.paths.clone()).into();
                     initialize_drag_source_helper(&req.paths, &data_obj);
                     let drop_kind = Arc::new(AtomicU8::new(ASYNC_DROP_NONE));

@@ -7,7 +7,7 @@
 //! DWM hit-testing for clicks, marquee selection, double-click hide/show, and
 //! Explorer `WM_DROPFILES` drops.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
@@ -40,15 +40,16 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FF_DONTCARE, FillRect, GetMonitorInfoW,
-    HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FF_DONTCARE, FillRect, GetDC,
+    GetMonitorInfoW, GetTextExtentPoint32W, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject,
     SetBkColor, SetTextColor, SetWindowRgn,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
-use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetFocus, GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, ReleaseCapture,
@@ -62,17 +63,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, ES_AUTOHSCROLL, ES_CENTER, GWLP_USERDATA, GetClientRect, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, HTCLIENT,
-    IDC_ARROW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
-    WM_SETFOCUS, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    DispatchMessageW, EC_LEFTMARGIN, EC_RIGHTMARGIN, ES_AUTOHSCROLL, ES_CENTER, ES_LEFT,
+    GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, HTCLIENT, IDC_ARROW, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_ACTIVATE,
+    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETFOCUS, WM_SYSKEYDOWN, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{HSTRING, w};
 
@@ -94,6 +96,7 @@ const WM_APP_SHUTDOWN: u32 = WM_APP + 0x204;
 const RENAME_EDIT_SUBCLASS_ID: usize = 0x444C_524E;
 const RENAME_EDIT_CTRL_ID: isize = 0x5101;
 const DRAG_THRESHOLD_PX: i32 = 4;
+const BLANK_MARQUEE_THRESHOLD_PX: i32 = 6;
 const MAX_CACHED_D2D_BITMAPS: usize = 512;
 
 /// Minimum non-zero alpha written to blank pixels so DWM hit-testing captures pointer & drop events
@@ -202,6 +205,7 @@ pub enum FreeDesktopEvent {
         screen_y: i32,
     },
     StartDragIcons {
+        path: String,
         start_screen: (i32, i32),
     },
     FilesDroppedFromExplorer {
@@ -232,15 +236,13 @@ struct PendingCommands {
     rename: Option<PendingRename>,
 }
 
-type FastMenuTargetSlot = Arc<Mutex<Option<(isize, u32, Arc<Mutex<Option<FreeDesktopEvent>>>)>>>;
-type FastDragTargetSlot = Arc<Mutex<Option<(isize, u32, Arc<Mutex<Option<FreeDesktopEvent>>>)>>>;
+type FastEventTargetSlot = Arc<Mutex<Option<(isize, u32, Arc<Mutex<VecDeque<FreeDesktopEvent>>>)>>>;
 
 struct ControllerInner {
     hwnd: Arc<AtomicIsize>,
     pending: Arc<Mutex<PendingCommands>>,
     sync_queued: Arc<AtomicBool>,
-    fast_menu_target: FastMenuTargetSlot,
-    fast_drag_target: FastDragTargetSlot,
+    fast_event_target: FastEventTargetSlot,
     shutdown_requested: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -303,13 +305,11 @@ impl FreeDesktopController {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<isize, Win32Error>>(1);
         let pending = Arc::new(Mutex::new(PendingCommands::default()));
         let sync_queued = Arc::new(AtomicBool::new(false));
-        let fast_menu_target: FastMenuTargetSlot = Arc::new(Mutex::new(None));
-        let fast_drag_target: FastDragTargetSlot = Arc::new(Mutex::new(None));
+        let fast_event_target: FastEventTargetSlot = Arc::new(Mutex::new(None));
         let hwnd_slot = Arc::new(AtomicIsize::new(0));
         let thread_pending = Arc::clone(&pending);
         let thread_sync_queued = Arc::clone(&sync_queued);
-        let thread_fast_menu_target = Arc::clone(&fast_menu_target);
-        let thread_fast_drag_target = Arc::clone(&fast_drag_target);
+        let thread_fast_event_target = Arc::clone(&fast_event_target);
         let thread_hwnd_slot = Arc::clone(&hwnd_slot);
 
         let handle = thread::Builder::new()
@@ -321,8 +321,7 @@ impl FreeDesktopController {
                     event_tx,
                     thread_pending,
                     thread_sync_queued,
-                    thread_fast_menu_target,
-                    thread_fast_drag_target,
+                    thread_fast_event_target,
                     thread_hwnd_slot,
                     ready_tx,
                 );
@@ -352,35 +351,24 @@ impl FreeDesktopController {
             hwnd: hwnd_slot,
             pending,
             sync_queued,
-            fast_menu_target,
-            fast_drag_target,
+            fast_event_target,
             shutdown_requested: AtomicBool::new(false),
             thread: Mutex::new(Some(handle)),
         });
         Ok((Self { inner }, event_rx))
     }
 
-    /// Configures a direct helper target for `FreeDesktop` right-click context menus so they open
-    /// immediately without bouncing through the hidden `egui` root viewport.
-    pub fn set_fast_menu_target(
-        &self,
-        hwnd: isize,
-        msg: u32,
-        slot: Arc<Mutex<Option<FreeDesktopEvent>>>,
-    ) {
-        *lock_unpoisoned(&self.inner.fast_menu_target) = Some((hwnd, msg, slot));
-    }
-
-    /// Configures a direct helper target for `FreeDesktop` icon drags so `StartDragIcons` wakes
-    /// the helper window immediately without waiting on the hidden `egui` root viewport.
-    pub fn set_fast_drag_target(
+    /// Configures a direct helper queue target for all `FreeDesktopEvent`s so rename commits,
+    /// double-clicks, drags, and context menus dispatch immediately without waiting on a hidden
+    /// `egui` root viewport.
+    pub fn set_fast_event_target(
         &self,
         notify_hwnd: isize,
         notify_msg: u32,
-        event_slot: Arc<Mutex<Option<FreeDesktopEvent>>>,
+        event_queue: Arc<Mutex<VecDeque<FreeDesktopEvent>>>,
     ) {
-        *lock_unpoisoned(&self.inner.fast_drag_target) =
-            Some((notify_hwnd, notify_msg, event_slot));
+        *lock_unpoisoned(&self.inner.fast_event_target) =
+            Some((notify_hwnd, notify_msg, event_queue));
     }
 
     /// Returns the native `HWND` handle of the `FreeDesktop` layered window (`0` after destroy).
@@ -811,7 +799,8 @@ impl DesktopRenderer {
             let rename_path = active_rename.map(|(p, _)| p);
             for item in &snapshot.icons {
                 let is_hovered = hovered_path == Some(item.path.as_str());
-                let hide_label = rename_path == Some(item.path.as_str());
+                let hide_label =
+                    rename_path.is_some_and(|rp| rp.eq_ignore_ascii_case(&item.path));
                 let bmp = self.get_or_create_bitmap(&rt, &item.path, target_icon_px);
                 draw_icon_cell(
                     &rt,
@@ -1421,8 +1410,7 @@ struct WindowState {
     event_tx: std::sync::mpsc::Sender<FreeDesktopEvent>,
     pending: Arc<Mutex<PendingCommands>>,
     sync_queued: Arc<AtomicBool>,
-    fast_menu_target: FastMenuTargetSlot,
-    fast_drag_target: FastDragTargetSlot,
+    fast_event_target: FastEventTargetSlot,
     snapshot: FreeDesktopSnapshot,
     renderer: DesktopRenderer,
     drag_state: MouseDragState,
@@ -1447,25 +1435,12 @@ impl Drop for WindowState {
 
 impl WindowState {
     fn emit(&self, event: FreeDesktopEvent) {
-        if matches!(
-            event,
-            FreeDesktopEvent::ContextMenuBlank { .. } | FreeDesktopEvent::ContextMenuIcon { .. }
-        ) && let Some((target_hwnd, target_msg, ref slot)) = *lock_unpoisoned(&self.fast_menu_target)
+        if let Some((target_hwnd, target_msg, ref queue)) =
+            *lock_unpoisoned(&self.fast_event_target)
             && target_hwnd != 0
             && target_msg != 0
         {
-            *lock_unpoisoned(slot) = Some(event);
-            let target = HWND(target_hwnd as *mut c_void);
-            let _ = unsafe { PostMessageW(Some(target), target_msg, WPARAM(0), LPARAM(0)) };
-            return;
-        }
-        if matches!(event, FreeDesktopEvent::StartDragIcons { .. })
-            && let Some((target_hwnd, target_msg, ref slot)) =
-                *lock_unpoisoned(&self.fast_drag_target)
-            && target_hwnd != 0
-            && target_msg != 0
-        {
-            *lock_unpoisoned(slot) = Some(event);
+            lock_unpoisoned(queue).push_back(event);
             let target = HWND(target_hwnd as *mut c_void);
             let _ = unsafe { PostMessageW(Some(target), target_msg, WPARAM(0), LPARAM(0)) };
             return;
@@ -1557,29 +1532,68 @@ impl WindowState {
 
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32;
         let bounds = normalized_bounds(self.snapshot.virtual_bounds);
-        let client_rect = compute_rename_edit_client_rect_for_dpi(
+        let base_rect = compute_rename_edit_client_rect_for_dpi(
             req.item_screen_rect,
             self.snapshot.virtual_bounds,
             dpi,
         );
-        let edit_w = client_rect.width().max(64);
-        let edit_h = client_rect.height().max(22);
-        let popup_x = bounds.left + client_rect.left - 3;
-        let popup_y = bounds.top + client_rect.top - 2;
-        let popup_w = edit_w + 6;
-        let popup_h = edit_h + 4;
-
-        let hinstance = unsafe { GetModuleHandleW(None) }.ok();
+        let (cw, ch) = effective_cell_size(self.snapshot.cell_size);
+        let font = create_rename_font(cw, ch, dpi);
         let (initial_text, stem_len) =
             resolve_rename_initial_text_and_sel(Path::new(&req.path), &req.current_name);
+        let measured_w = measure_font_text_width(font, &initial_text);
+
+        let item_w = req.item_screen_rect.width().max(72);
+        let min_w = (item_w - 4).max(88);
+        let max_w = bounds.width().min(340).max(min_w);
+        let desired_w = (measured_w + 26).clamp(min_w, max_w);
+        let edit_h = base_rect.height().max(22);
+
+        let item_rect_win = RECT {
+            left: req.item_screen_rect.left,
+            top: req.item_screen_rect.top,
+            right: req.item_screen_rect.right,
+            bottom: req.item_screen_rect.bottom,
+        };
+        let mut clamp_rc = bounds;
+        let mon = unsafe { MonitorFromRect(&item_rect_win, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+            clamp_rc = Rect::new(
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right,
+                mi.rcWork.bottom,
+            );
+        }
+        let avail_w = (clamp_rc.width() - 8).max(min_w);
+        let edit_w = desired_w.min(avail_w);
+        let popup_w = edit_w + 6;
+        let popup_h = edit_h + 4;
+        let item_center_x = req.item_screen_rect.left + req.item_screen_rect.width() / 2;
+        let max_popup_x = (clamp_rc.right - popup_w - 2).max(clamp_rc.left + 2);
+        let popup_x = (item_center_x - popup_w / 2).clamp(clamp_rc.left + 2, max_popup_x);
+        let popup_y = bounds.top + base_rect.top - 2;
+        let client_rect = Rect::new(
+            popup_x + 3 - bounds.left,
+            base_rect.top,
+            popup_x + 3 - bounds.left + edit_w,
+            base_rect.top + edit_h,
+        );
+
+        let hinstance = unsafe { GetModuleHandleW(None) }.ok();
         let text_w = HSTRING::from(initial_text.as_str());
 
-        // Host the Win32 EDIT inside an owned non-layered WS_POPUP window because a standard GDI
-        // child HWND on a ULW_ALPHA layered parent (`DeskLite_FreeDesktop`) renders as an empty
-        // black rectangle under DWM composition.
+        // Host the Win32 EDIT inside an unowned non-layered topmost WS_POPUP window:
+        // - No WS_EX_LAYERED / ULW_ALPHA avoids the black GDI child rectangle bug.
+        // - hWndParent = None avoids Win32 owner Z-order coupling that would pull
+        //   DeskLite_FreeDesktop above fences on SetForegroundWindow(popup_hwnd).
         let Ok(popup_hwnd) = (unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 FREE_RENAME_POPUP_CLASS_NAME,
                 FREE_RENAME_POPUP_TITLE,
                 WS_POPUP | WS_CLIPCHILDREN,
@@ -1587,12 +1601,17 @@ impl WindowState {
                 popup_y,
                 popup_w,
                 popup_h,
-                Some(self.hwnd),
+                None,
                 None,
                 hinstance.map(Into::into),
                 Some((self as *mut WindowState).cast()),
             )
         }) else {
+            if !font.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+            }
             self.emit(FreeDesktopEvent::RenameCancelled);
             return;
         };
@@ -1604,6 +1623,11 @@ impl WindowState {
             }
         }
 
+        let align_style = if measured_w > edit_w - 14 {
+            ES_LEFT
+        } else {
+            ES_CENTER
+        };
         let Ok(edit_hwnd) = (unsafe {
             CreateWindowExW(
                 Default::default(),
@@ -1612,7 +1636,7 @@ impl WindowState {
                 WS_CHILD
                     | WS_VISIBLE
                     | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                        (ES_AUTOHSCROLL | ES_CENTER) as u32,
+                        (ES_AUTOHSCROLL | align_style) as u32,
                     ),
                 3,
                 2,
@@ -1626,51 +1650,14 @@ impl WindowState {
         }) else {
             unsafe {
                 let _ = DestroyWindow(popup_hwnd);
+                if !font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
             }
             self.emit(FreeDesktopEvent::RenameCancelled);
             return;
         };
 
-        let (cw, ch) = effective_cell_size(self.snapshot.cell_size);
-        let font_px = -(compute_label_font_size(cw, ch, dpi).round() as i32);
-        let font = unsafe {
-            let primary = CreateFontW(
-                font_px,
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                (FF_DONTCARE.0 | DEFAULT_PITCH.0) as u32,
-                w!("Microsoft YaHei UI"),
-            );
-            if primary.is_invalid() {
-                CreateFontW(
-                    font_px,
-                    0,
-                    0,
-                    0,
-                    400,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY,
-                    (FF_DONTCARE.0 | DEFAULT_PITCH.0) as u32,
-                    w!("Segoe UI"),
-                )
-            } else {
-                primary
-            }
-        };
         if !font.is_invalid() {
             unsafe {
                 let _ = SendMessageW(
@@ -1680,6 +1667,14 @@ impl WindowState {
                     Some(LPARAM(1)),
                 );
             }
+        }
+        unsafe {
+            let _ = SendMessageW(
+                edit_hwnd,
+                EM_SETMARGINS,
+                Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)),
+                Some(LPARAM((4 | (4 << 16)) as isize)),
+            );
         }
 
         let state_ptr = self as *mut WindowState as usize;
@@ -1748,11 +1743,9 @@ impl WindowState {
             FreeDesktopEvent::RenameCancelled
         };
 
-        let popup_hwnd = rename.popup_hwnd;
         cleanup_rename_controls(&rename);
         unsafe {
-            let fg = GetForegroundWindow();
-            if fg == self.hwnd || fg == popup_hwnd {
+            if GetForegroundWindow() == self.hwnd {
                 let _ = SetFocus(Some(self.hwnd));
             }
         }
@@ -1762,11 +1755,9 @@ impl WindowState {
 
     fn destroy_inline_rename_silently(&mut self) {
         if let Some(rename) = self.inline_rename.take() {
-            let popup_hwnd = rename.popup_hwnd;
             cleanup_rename_controls(&rename);
             unsafe {
-                let fg = GetForegroundWindow();
-                if fg == self.hwnd || fg == popup_hwnd {
+                if GetForegroundWindow() == self.hwnd {
                     let _ = SetFocus(Some(self.hwnd));
                 }
             }
@@ -1775,6 +1766,71 @@ impl WindowState {
             set_rename_popup_hwnd(0);
         }
     }
+}
+
+fn create_rename_font(cw: i32, ch: i32, dpi: f32) -> HFONT {
+    let font_px = -(compute_label_font_size(cw, ch, dpi).round() as i32);
+    unsafe {
+        let primary = CreateFontW(
+            font_px,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (FF_DONTCARE.0 | DEFAULT_PITCH.0) as u32,
+            w!("Microsoft YaHei UI"),
+        );
+        if primary.is_invalid() {
+            CreateFontW(
+                font_px,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                (FF_DONTCARE.0 | DEFAULT_PITCH.0) as u32,
+                w!("Segoe UI"),
+            )
+        } else {
+            primary
+        }
+    }
+}
+
+fn measure_font_text_width(font: HFONT, text: &str) -> i32 {
+    if font.is_invalid() || text.is_empty() {
+        return 0;
+    }
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let hdc = unsafe { GetDC(None) };
+    if hdc.is_invalid() {
+        return 0;
+    }
+    let prev = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
+    let mut sz = SIZE::default();
+    let ok = unsafe { GetTextExtentPoint32W(hdc, &utf16, &mut sz) }.as_bool();
+    if !prev.is_invalid() {
+        unsafe {
+            let _ = SelectObject(hdc, prev);
+        }
+    }
+    unsafe {
+        let _ = ReleaseDC(None, hdc);
+    }
+    if ok { sz.cx.max(0) } else { 0 }
 }
 
 fn cleanup_rename_controls(rename: &InlineRenameState) {
@@ -1813,8 +1869,7 @@ fn run_window_thread(
     event_tx: std::sync::mpsc::Sender<FreeDesktopEvent>,
     pending: Arc<Mutex<PendingCommands>>,
     sync_queued: Arc<AtomicBool>,
-    fast_menu_target: FastMenuTargetSlot,
-    fast_drag_target: FastDragTargetSlot,
+    fast_event_target: FastEventTargetSlot,
     hwnd_slot: Arc<AtomicIsize>,
     ready_tx: std::sync::mpsc::SyncSender<Result<isize, Win32Error>>,
 ) {
@@ -1865,8 +1920,7 @@ fn run_window_thread(
         event_tx,
         pending,
         sync_queued,
-        fast_menu_target,
-        fast_drag_target,
+        fast_event_target,
         snapshot: FreeDesktopSnapshot::default(),
         renderer,
         drag_state: MouseDragState::None,
@@ -2408,17 +2462,21 @@ fn decode_free_desktop_hotkey(wparam: WPARAM, lparam: LPARAM) -> Option<FreeDesk
 fn handle_lbutton_down(state: &mut WindowState, wparam: WPARAM, lparam: LPARAM) {
     state.finish_inline_rename(true);
     state.suppress_next_lbutton_up = false;
-    ensure_window_foreground_and_focus(state.hwnd);
 
     let screen_pt = screen_point_from_lparam(lparam, state.snapshot.virtual_bounds);
     let ctrl = (wparam.0 & MK_CONTROL.0 as usize) != 0;
     let shift = (wparam.0 & MK_SHIFT.0 as usize) != 0;
+    let hit_idx = hit_test_icon_at(&state.snapshot, screen_pt);
+
+    if !state.snapshot.hide_all_fences && hit_idx.is_some() {
+        ensure_window_foreground_and_focus(state.hwnd);
+    }
 
     unsafe {
         let _ = SetCapture(state.hwnd);
     }
 
-    if let Some(idx) = hit_test_icon_at(&state.snapshot, screen_pt) {
+    if let Some(idx) = hit_idx {
         let path = state.snapshot.icons[idx].path.clone();
         state.drag_state = MouseDragState::PendingIcon {
             path,
@@ -2449,8 +2507,11 @@ fn handle_mouse_move(state: &mut WindowState, lparam: LPARAM) {
 
     let screen_pt = screen_point_from_lparam(lparam, state.snapshot.virtual_bounds);
     match &mut state.drag_state {
-        MouseDragState::PendingIcon { start_screen, .. } => {
+        MouseDragState::PendingIcon {
+            path, start_screen, ..
+        } => {
             if exceeded_drag_threshold(*start_screen, screen_pt) {
+                let path = path.clone();
                 let start = *start_screen;
                 state.drag_state = MouseDragState::None;
                 unsafe {
@@ -2459,6 +2520,7 @@ fn handle_mouse_move(state: &mut WindowState, lparam: LPARAM) {
                     }
                 }
                 state.emit(FreeDesktopEvent::StartDragIcons {
+                    path,
                     start_screen: (start.x, start.y),
                 });
             }
@@ -2467,7 +2529,7 @@ fn handle_mouse_move(state: &mut WindowState, lparam: LPARAM) {
             start_screen,
             additive,
         } => {
-            if exceeded_drag_threshold(*start_screen, screen_pt) {
+            if exceeded_threshold(*start_screen, screen_pt, BLANK_MARQUEE_THRESHOLD_PX) {
                 state.drag_state = MouseDragState::Marquee {
                     origin: *start_screen,
                     current: screen_pt,
@@ -2653,9 +2715,12 @@ fn rect_from_points(a: Point, b: Point) -> Rect {
     Rect::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y))
 }
 
+fn exceeded_threshold(start: Point, current: Point, threshold_px: i32) -> bool {
+    (current.x - start.x).abs() > threshold_px || (current.y - start.y).abs() > threshold_px
+}
+
 fn exceeded_drag_threshold(start: Point, current: Point) -> bool {
-    (current.x - start.x).abs() > DRAG_THRESHOLD_PX
-        || (current.y - start.y).abs() > DRAG_THRESHOLD_PX
+    exceeded_threshold(start, current, DRAG_THRESHOLD_PX)
 }
 
 fn hit_test_icon_at(snapshot: &FreeDesktopSnapshot, screen_pt: Point) -> Option<usize> {
@@ -2757,6 +2822,16 @@ mod tests {
         assert!(!exceeded_drag_threshold(start, Point { x: 104, y: 104 }));
         assert!(exceeded_drag_threshold(start, Point { x: 105, y: 100 }));
         assert!(exceeded_drag_threshold(start, Point { x: 100, y: 95 }));
+        assert!(!exceeded_threshold(
+            start,
+            Point { x: 106, y: 106 },
+            BLANK_MARQUEE_THRESHOLD_PX
+        ));
+        assert!(exceeded_threshold(
+            start,
+            Point { x: 107, y: 100 },
+            BLANK_MARQUEE_THRESHOLD_PX
+        ));
     }
 
     #[test]
