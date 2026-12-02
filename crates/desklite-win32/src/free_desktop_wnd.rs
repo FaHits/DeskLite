@@ -15,6 +15,7 @@ use std::ptr::{null_mut, slice_from_raw_parts};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use desklite_core::{Point, Rect};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -1419,6 +1420,7 @@ struct WindowState {
     suppress_next_lbutton_up: bool,
     inline_rename: Option<InlineRenameState>,
     rename_bg_brush: HBRUSH,
+    last_blank_dblclk_at: Option<Instant>,
     window_shown: bool,
 }
 
@@ -1485,8 +1487,10 @@ impl WindowState {
             return;
         }
 
-        let prev_bounds = self.snapshot.virtual_bounds;
+        let prev_bounds = normalized_bounds(self.snapshot.virtual_bounds);
+        let mut snapshot_changed = false;
         if let Some(snap) = new_snapshot {
+            snapshot_changed = !snapshot_visuals_equal(&self.snapshot, &snap);
             self.snapshot = snap;
         }
         if let Some(bounds) = new_bounds {
@@ -1494,7 +1498,8 @@ impl WindowState {
         }
 
         let bounds = normalized_bounds(self.snapshot.virtual_bounds);
-        if bounds != prev_bounds || !self.window_shown {
+        let bounds_changed = bounds != prev_bounds;
+        if bounds_changed || !self.window_shown {
             let _ = unsafe {
                 SetWindowPos(
                     self.hwnd,
@@ -1508,7 +1513,9 @@ impl WindowState {
             };
         }
 
-        self.repaint();
+        if bounds_changed || !self.window_shown || snapshot_changed {
+            self.repaint();
+        }
 
         if !self.window_shown {
             unsafe {
@@ -1929,6 +1936,7 @@ fn run_window_thread(
         suppress_next_lbutton_up: false,
         inline_rename: None,
         rename_bg_brush,
+        last_blank_dblclk_at: None,
         window_shown: false,
     });
     let state_ptr = Box::into_raw(boxed_state);
@@ -2609,12 +2617,19 @@ fn handle_lbutton_dblclk(state: &mut WindowState, lparam: LPARAM) {
         let path = state.snapshot.icons[idx].path.clone();
         state.emit(FreeDesktopEvent::IconDoubleClicked { path });
     } else {
+        let now = Instant::now();
+        if state
+            .last_blank_dblclk_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(180))
+        {
+            return;
+        }
+        state.last_blank_dblclk_at = Some(now);
         state.emit(FreeDesktopEvent::BlankDoubleClicked);
     }
 }
 
 fn handle_rbutton_up(state: &mut WindowState, lparam: LPARAM) {
-    ensure_window_foreground_and_focus(state.hwnd);
     let mut pt = POINT {
         x: signed_loword(lparam.0),
         y: signed_hiword(lparam.0),
@@ -2688,6 +2703,14 @@ fn screen_point_from_lparam(lparam: LPARAM, virtual_bounds: Rect) -> Point {
         x: bounds.left + signed_loword(lparam.0),
         y: bounds.top + signed_hiword(lparam.0),
     }
+}
+
+fn snapshot_visuals_equal(a: &FreeDesktopSnapshot, b: &FreeDesktopSnapshot) -> bool {
+    a.hide_all_fences == b.hide_all_fences
+        && a.cell_size == b.cell_size
+        && a.icon_epoch == b.icon_epoch
+        && a.toast == b.toast
+        && a.icons == b.icons
 }
 
 fn normalized_bounds(bounds: Rect) -> Rect {
@@ -2920,5 +2943,38 @@ mod tests {
         assert_eq!((w, h), (4, 4));
         assert_eq!(out.len(), 4 * 4 * 4);
         assert_eq!(&out[0..4], &[40, 80, 120, 200]);
+    }
+
+    #[test]
+    fn snapshot_visuals_equal_ignores_bounds_only_and_detects_visual_diffs() {
+        let base = FreeDesktopSnapshot {
+            virtual_bounds: Rect::new(0, 0, 2560, 1392),
+            cell_size: (99, 122),
+            hide_all_fences: false,
+            icons: vec![FreeDesktopRenderItem {
+                path: r"D:\Desktop\demo.txt".to_string(),
+                display_name: "demo.txt".to_string(),
+                pos: Point { x: 20, y: 20 },
+                selected: false,
+                is_cut: false,
+            }],
+            toast: None,
+            icon_epoch: 1,
+        };
+        let mut same_visuals_diff_bounds = base.clone();
+        same_visuals_diff_bounds.virtual_bounds = Rect::new(0, 0, 2560, 1440);
+        assert!(snapshot_visuals_equal(&base, &same_visuals_diff_bounds));
+
+        let mut selected_diff = base.clone();
+        selected_diff.icons[0].selected = true;
+        assert!(!snapshot_visuals_equal(&base, &selected_diff));
+
+        let mut toast_diff = base.clone();
+        toast_diff.toast = Some("copied".to_string());
+        assert!(!snapshot_visuals_equal(&base, &toast_diff));
+
+        let mut epoch_diff = base.clone();
+        epoch_diff.icon_epoch = 2;
+        assert!(!snapshot_visuals_equal(&base, &epoch_diff));
     }
 }

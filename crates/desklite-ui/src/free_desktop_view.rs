@@ -401,6 +401,7 @@ pub fn handle_free_desktop_event(
             let prev_fences = collect_non_empty_selected_fences(&guard);
             guard.clear_all_selections_except(Some(SelectionScope::FreeDesktop));
             res.repaint_fences = prev_fences;
+            let mut skip_snapshot_refresh = false;
 
             if shift {
                 let anchor_key = guard.free_selection_anchor.clone();
@@ -432,27 +433,38 @@ pub fn handle_free_desktop_event(
                 guard.free_selection_anchor = Some(key.clone());
                 guard.free_focus_path = Some(key);
             } else {
-                guard.free_selected_paths.clear();
-                guard.free_selected_paths.insert(key.clone());
-                guard.free_selection_anchor = Some(key.clone());
-                guard.free_focus_path = Some(key);
-                if let Some(dispatcher) = guard.menu_dispatcher.clone() {
-                    dispatcher(FenceCommand::PrefetchShellMenu {
-                        paths: vec![path.clone()],
-                        owner_hwnd: guard.free_desktop_hwnd,
-                    });
+                let already_single_selected = guard.free_selected_paths.len() == 1
+                    && guard.free_selected_paths.contains(&key)
+                    && guard.free_focus_path.as_deref() == Some(key.as_str());
+                if already_single_selected {
+                    skip_snapshot_refresh = true;
+                } else {
+                    guard.free_selected_paths.clear();
+                    guard.free_selected_paths.insert(key.clone());
+                    guard.free_selection_anchor = Some(key.clone());
+                    guard.free_focus_path = Some(key);
+                    if let Some(dispatcher) = guard.menu_dispatcher.clone() {
+                        dispatcher(FenceCommand::PrefetchShellMenu {
+                            paths: vec![path.clone()],
+                            owner_hwnd: guard.free_desktop_hwnd,
+                        });
+                    }
                 }
             }
             if shift {
                 guard.free_focus_path = Some(normalize_path_key(&path));
             }
-            res.needs_snapshot_refresh = true;
+            if !skip_snapshot_refresh {
+                res.needs_snapshot_refresh = true;
+            }
         }
         FreeDesktopEvent::IconDoubleClicked { path } => {
             let mut guard = lock_unpoisoned(shared);
             res.repaint_fences = collect_non_empty_selected_fences(&guard);
             guard.clear_all_selections_except(Some(SelectionScope::FreeDesktop));
-            res.launch_path = Some(path);
+            if guard.allow_launch_path(&path) {
+                res.launch_path = Some(path);
+            }
         }
         FreeDesktopEvent::BlankClicked => {
             let mut guard = lock_unpoisoned(shared);

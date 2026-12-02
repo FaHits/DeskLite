@@ -1265,7 +1265,7 @@ pub fn render_inspector_viewport(
             ctx.request_repaint();
         } else if insp.needs_uncloak {
             desklite_win32::move_window_no_z(insp.hwnd, insp.initial_pos.0, insp.initial_pos.1);
-            post_uncloak_after_swap(insp.hwnd);
+            post_uncloak_after_swap(insp.hwnd, 0);
             if let Some(ref mut ins) = lock_unpoisoned(shared).inspector {
                 ins.needs_uncloak = false;
             }

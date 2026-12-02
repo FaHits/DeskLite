@@ -421,6 +421,9 @@ fn launch_fence_item_async(
     shared: &Arc<Mutex<SharedFenceState>>,
     ctx: &egui::Context,
 ) {
+    if !lock_unpoisoned(shared).allow_launch_path(path) {
+        return;
+    }
     let shared_cb = Arc::clone(shared);
     let ctx_cb = ctx.clone();
     launch_item_async(
@@ -1383,6 +1386,9 @@ pub fn toggle_collapse(
     let collapsed_phys_h = (COLLAPSED_HEIGHT * ppp).round() as i32;
 
     let mut guard = lock_unpoisoned(shared);
+    if !guard.allow_collapse_toggle(fence_id) {
+        return;
+    }
     let my_hwnd = guard.attached_hwnds.get(&fence_id).copied().unwrap_or(0);
     let live_outer = if my_hwnd != 0 {
         desklite_win32::window_outer_rect(my_hwnd)

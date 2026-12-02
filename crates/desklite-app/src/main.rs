@@ -34,20 +34,20 @@ use desklite_win32::{
     FolderWatcher, FreeDesktopController, FreeDesktopEvent, HybridMenuOutcome, IconCache, TrayIcon,
     WM_APP_PORTAL_DIRTY, WM_APP_TRAY, all_desktop_dirs, allow_dark_mode_for_window,
     allow_foreground_self, append_lazy_desktop_background_submenu, apply_unified_menu_style,
-    clear_prefetched_shell_menu, clipboard_has_files, enable_dark_popup_menus,
-    enable_per_monitor_dpi_v2, focus_window_now, force_foreground_for_popup,
-    foreground_window_handle, handle_active_shell_menu_msg, handle_autostart_cli_args,
-    handle_watchdog_cli_args, hide_all_fences_immediately, install_desktop_z_win_event_hooks,
-    install_ui_thread_cloak_hook, install_unhandled_exception_desktop_restore,
-    invoke_shell_context_command, is_desktop_dir_path, is_directly_on_desktop,
-    is_display_wake_power_broadcast, is_shell_menu_cmd_id, is_vault_path, launch_item_async,
-    migrate_vault_item_to_desktop, pick_folder_dialog, post_reassert_all_fences_z,
-    prefetch_shell_items_menu, probe_display_topology, reassert_desktop_z_order_sync,
-    refresh_cached_desktop_handles, register_power_and_session_notifications,
-    restore_all_desktop_icons, scan_portal_directory, set_external_foreground_notify_target,
-    set_shell_desktop_icons_visible, set_window_cloaked, set_window_rect_no_z,
-    set_z_reassert_notify_target, show_hybrid_shell_items_menu, spawn_desktop_watchdog,
-    strip_alt_tab_from_host, unregister_power_and_session_notifications,
+    bump_uncloak_generation, clear_prefetched_shell_menu, clipboard_has_files,
+    enable_dark_popup_menus, enable_per_monitor_dpi_v2, focus_window_now,
+    force_foreground_for_popup, foreground_window_handle, handle_active_shell_menu_msg,
+    handle_autostart_cli_args, handle_watchdog_cli_args, hide_all_fences_immediately,
+    install_desktop_z_win_event_hooks, install_ui_thread_cloak_hook,
+    install_unhandled_exception_desktop_restore, invoke_shell_context_command, is_desktop_dir_path,
+    is_directly_on_desktop, is_display_wake_power_broadcast, is_shell_menu_cmd_id, is_vault_path,
+    launch_item_async, mark_z_reassert_shutting_down, migrate_vault_item_to_desktop,
+    pick_folder_dialog, post_reassert_all_fences_z, prefetch_shell_items_menu,
+    probe_display_topology, reassert_desktop_z_order_sync, refresh_cached_desktop_handles,
+    register_power_and_session_notifications, restore_all_desktop_icons, scan_portal_directory,
+    set_external_foreground_notify_target, set_shell_desktop_icons_visible, set_window_cloaked,
+    set_window_rect_no_z, set_z_reassert_notify_target, show_hybrid_shell_items_menu,
+    spawn_desktop_watchdog, strip_alt_tab_from_host, unregister_power_and_session_notifications,
 };
 use egui::{Pos2, Vec2, ViewportBuilder, ViewportCommand, ViewportId, WindowLevel};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -82,14 +82,14 @@ const SHELL_VERIFY_DELAY_2_MS: u32 = 700;
 const TRANSIENT_RETRY_TIMER: usize = 105;
 const TRANSIENT_RETRY_MS: u32 = 350;
 const MAX_TRANSIENT_RETRIES: u8 = 8;
-const Z_REASSERT_TIMER_1: usize = 106;
-const Z_REASSERT_DELAY_1_MS: u32 = 50;
 const Z_REASSERT_TIMER_2: usize = 107;
-const Z_REASSERT_DELAY_2_MS: u32 = 170;
+const Z_REASSERT_DELAY_2_MS: u32 = 180;
 const PREFETCH_EXPIRE_TIMER: usize = 109;
 const PREFETCH_EXPIRE_DELAY_MS: u32 = 3000;
 const PREFETCH_DEBOUNCE_TIMER: usize = 112;
 const PREFETCH_DEBOUNCE_DELAY_MS: u32 = 150;
+const HIDE_SAVE_DEBOUNCE_TIMER: usize = 113;
+const HIDE_SAVE_DEBOUNCE_DELAY_MS: u32 = 600;
 
 const WM_APP_SYNC_WATCHERS: u32 = WM_APP + 20;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 21;
@@ -452,26 +452,61 @@ fn begin_free_inline_rename(
     ctrl.begin_inline_rename(path, cur_name, rect);
 }
 
+fn dedup_fast_free_events(events: impl IntoIterator<Item = FreeDesktopEvent>) -> Vec<FreeDesktopEvent> {
+    let mut deduped = Vec::new();
+    let mut saw_blank_dblclk = false;
+    for ev in events {
+        match ev {
+            FreeDesktopEvent::BlankClicked => {
+                if !matches!(deduped.last(), Some(FreeDesktopEvent::BlankClicked)) {
+                    deduped.push(ev);
+                }
+            }
+            FreeDesktopEvent::BlankDoubleClicked => {
+                if !saw_blank_dblclk {
+                    saw_blank_dblclk = true;
+                    deduped.push(ev);
+                }
+            }
+            other => deduped.push(other),
+        }
+    }
+    deduped
+}
+
 fn apply_toggle_hide_all_fences(
-    layout_path: &Path,
+    helper_hwnd: isize,
     shared: &Arc<Mutex<SharedFenceState>>,
     free_desktop_ctrl: &Arc<Mutex<Option<FreeDesktopController>>>,
     ctx: &egui::Context,
+    from_menu: bool,
 ) {
+    let min_ms = if from_menu { 120 } else { 220 };
     let (now_hidden, fence_ids, snapshot) = {
         let mut guard = lock_unpoisoned(shared);
+        if !guard.allow_hide_toggle(min_ms) {
+            return;
+        }
+        bump_uncloak_generation();
         guard.config.hide_all_fences = !guard.config.hide_all_fences;
         guard.dirty_layout = true;
+        guard.pending_save_at =
+            Some(Instant::now() + Duration::from_millis(u64::from(HIDE_SAVE_DEBOUNCE_DELAY_MS)));
         let now_hidden = guard.config.hide_all_fences;
-        if !now_hidden {
-            let targets: Vec<(i32, isize)> = guard
-                .attached_hwnds
-                .iter()
-                .map(|(&fid, &h)| (fid, h))
-                .collect();
+        let targets: Vec<(i32, isize)> = guard
+            .attached_hwnds
+            .iter()
+            .map(|(&fid, &h)| (fid, h))
+            .collect();
+        if now_hidden {
+            guard.pending_reveal_fences.clear();
+            for (_fid, hwnd) in targets {
+                set_window_cloaked(hwnd, true);
+            }
+        } else {
             for (fid, hwnd) in targets {
                 set_window_cloaked(hwnd, true);
-                guard.pending_reveal_fences.insert(fid, 2);
+                guard.pending_reveal_fences.insert(fid, 1);
             }
         }
         let ids: Vec<i32> = guard.config.fences.iter().map(|f| f.id).collect();
@@ -480,10 +515,19 @@ fn apply_toggle_hide_all_fences(
         (now_hidden, ids, snap)
     };
 
+    if helper_hwnd != 0 {
+        unsafe {
+            SetTimer(
+                Some(HWND(helper_hwnd as *mut _)),
+                HIDE_SAVE_DEBOUNCE_TIMER,
+                HIDE_SAVE_DEBOUNCE_DELAY_MS,
+                None,
+            );
+        }
+    }
     if let Some(ctrl) = lock_unpoisoned(free_desktop_ctrl).as_ref().cloned() {
         ctrl.update_snapshot(snapshot);
     }
-    save_shared_now(layout_path, shared, "toggle_hide_all_fences");
     if !now_hidden {
         let guard = lock_unpoisoned(shared);
         for fid in fence_ids {
@@ -597,7 +641,6 @@ enum BgEvent {
     TrayNewPortal(String),
     TrayRealign,
     TrayOpenSettings,
-    ToggleHideAllFences,
     BindPortalResult(i32, String),
     FenceMenuCommand(i32, CollapsedMenuCommand),
     FreeDesktopMenuCmd(FreeDesktopMenuCommand),
@@ -723,10 +766,11 @@ impl HelperState {
                 }
                 FenceCommand::ToggleHideAllFences => {
                     apply_toggle_hide_all_fences(
-                        &self.layout_path,
+                        self.hwnd.0 as isize,
                         &self.shared,
                         &self.free_desktop_ctrl,
                         &self.egui_ctx,
+                        false,
                     );
                 }
                 other => remaining_cmds.push(other),
@@ -914,8 +958,13 @@ impl HelperState {
                 self.spawn_folder_picker_for_new_portal();
             }
             TRAY_CMD_TOGGLE_HIDE_ALL => {
-                let _ = self.tx.send(BgEvent::ToggleHideAllFences);
-                self.egui_ctx.request_repaint_of(ViewportId::ROOT);
+                apply_toggle_hide_all_fences(
+                    self.hwnd.0 as isize,
+                    &self.shared,
+                    &self.free_desktop_ctrl,
+                    &self.egui_ctx,
+                    true,
+                );
             }
             TRAY_CMD_ARRANGE_NAME => {
                 let _ = self
@@ -1306,10 +1355,13 @@ impl HelperState {
                 self.egui_ctx.request_repaint_of(ViewportId::ROOT);
             }
             FREE_CMD_TOGGLE_HIDE_ALL => {
-                let _ = self.tx.send(BgEvent::FreeDesktopMenuCmd(
-                    FreeDesktopMenuCommand::ToggleHideAllFences,
-                ));
-                self.egui_ctx.request_repaint_of(ViewportId::ROOT);
+                apply_toggle_hide_all_fences(
+                    self.hwnd.0 as isize,
+                    &self.shared,
+                    &self.free_desktop_ctrl,
+                    &self.egui_ctx,
+                    true,
+                );
             }
             FREE_CMD_ARRANGE_NAME => {
                 let _ = self.tx.send(BgEvent::FreeDesktopMenuCmd(
@@ -1816,7 +1868,7 @@ unsafe extern "system" fn helper_wnd_proc(
         WM_APP_FAST_FREE_EVENT => {
             let events: Vec<FreeDesktopEvent> = {
                 let mut q = lock_unpoisoned(&st.fast_free_events);
-                q.drain(..).collect()
+                dedup_fast_free_events(q.drain(..))
             };
             for ev in events {
                 st.dispatch_fast_free_event(ev);
@@ -1833,10 +1885,8 @@ unsafe extern "system" fn helper_wnd_proc(
             LRESULT(0)
         }
         WM_APP_REASSERT_DESKTOP_Z => {
-            if !st.shutting_down {
-                reassert_desktop_z_order_sync();
+            if !st.shutting_down && reassert_desktop_z_order_sync() {
                 unsafe {
-                    SetTimer(Some(hwnd), Z_REASSERT_TIMER_1, Z_REASSERT_DELAY_1_MS, None);
                     SetTimer(Some(hwnd), Z_REASSERT_TIMER_2, Z_REASSERT_DELAY_2_MS, None);
                 }
             }
@@ -1868,6 +1918,7 @@ unsafe extern "system" fn helper_wnd_proc(
             LRESULT(0)
         }
         WM_APP_SHUTDOWN => {
+            mark_z_reassert_shutting_down();
             st.shutting_down = true;
             set_z_reassert_notify_target(0, 0);
             st.watchers.clear();
@@ -1877,9 +1928,9 @@ unsafe extern "system" fn helper_wnd_proc(
             let _ = unsafe { KillTimer(Some(hwnd), SHELL_VERIFY_TIMER_1) };
             let _ = unsafe { KillTimer(Some(hwnd), SHELL_VERIFY_TIMER_2) };
             let _ = unsafe { KillTimer(Some(hwnd), TRANSIENT_RETRY_TIMER) };
-            let _ = unsafe { KillTimer(Some(hwnd), Z_REASSERT_TIMER_1) };
             let _ = unsafe { KillTimer(Some(hwnd), Z_REASSERT_TIMER_2) };
             let _ = unsafe { KillTimer(Some(hwnd), PREFETCH_EXPIRE_TIMER) };
+            let _ = unsafe { KillTimer(Some(hwnd), HIDE_SAVE_DEBOUNCE_TIMER) };
             clear_prefetched_shell_menu();
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -2034,10 +2085,17 @@ unsafe extern "system" fn helper_wnd_proc(
             clear_prefetched_shell_menu();
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == Z_REASSERT_TIMER_1 || wparam.0 == Z_REASSERT_TIMER_2 => {
-            let _ = unsafe { KillTimer(Some(hwnd), wparam.0) };
+        WM_TIMER if wparam.0 == Z_REASSERT_TIMER_2 => {
+            let _ = unsafe { KillTimer(Some(hwnd), Z_REASSERT_TIMER_2) };
             if !st.shutting_down {
                 reassert_desktop_z_order_sync();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == HIDE_SAVE_DEBOUNCE_TIMER => {
+            let _ = unsafe { KillTimer(Some(hwnd), HIDE_SAVE_DEBOUNCE_TIMER) };
+            if !st.shutting_down {
+                save_shared_now(&st.layout_path, &st.shared, "hide_toggle_debounced");
             }
             LRESULT(0)
         }
@@ -2047,6 +2105,7 @@ unsafe extern "system" fn helper_wnd_proc(
         }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
+                mark_z_reassert_shutting_down();
                 st.shutting_down = true;
                 hide_all_fences_immediately();
                 if let Some(ctrl) = lock_unpoisoned(&st.free_desktop_ctrl).as_ref().cloned() {
@@ -2236,6 +2295,7 @@ impl DeskLiteEguiApp {
 
     fn begin_shutdown(&mut self, ctx: &egui::Context) {
         if !self.shutting_down {
+            mark_z_reassert_shutting_down();
             self.shutting_down = true;
             hide_all_fences_immediately();
             self.free_desktop_ctrl.shutdown();
@@ -2419,10 +2479,11 @@ impl DeskLiteEguiApp {
 
     fn toggle_hide_all_fences(&self, ctx: &egui::Context) {
         apply_toggle_hide_all_fences(
-            &self.layout_path,
+            self.helper_hwnd,
             &self.shared,
             &self.free_desktop_ctrl_slot,
             ctx,
+            false,
         );
     }
 
@@ -2478,9 +2539,6 @@ impl DeskLiteEguiApp {
                 }
                 BgEvent::TrayOpenSettings => {
                     open_param_editor_for_default(&self.shared, ctx);
-                }
-                BgEvent::ToggleHideAllFences => {
-                    self.toggle_hide_all_fences(ctx);
                 }
                 BgEvent::BindPortalResult(fid, dir) => {
                     if is_desktop_dir_path(Path::new(&dir)) {
@@ -2919,19 +2977,21 @@ impl eframe::App for DeskLiteEguiApp {
             if self.prev_hide_all_fences && !hide_all_fences {
                 let mut any_fallback = false;
                 let mut guard = lock_unpoisoned(&self.shared);
-                let targets: Vec<(i32, isize)> = guard
-                    .attached_hwnds
-                    .iter()
-                    .map(|(&fid, &h)| (fid, h))
-                    .collect();
-                for (fid, hwnd) in targets {
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        guard.pending_reveal_fences.entry(fid)
-                    {
-                        set_window_cloaked(hwnd, true);
-                        e.insert(2);
-                        guard.request_repaint_fence(&ctx, fid);
-                        any_fallback = true;
+                if !guard.config.hide_all_fences {
+                    let targets: Vec<(i32, isize)> = guard
+                        .attached_hwnds
+                        .iter()
+                        .map(|(&fid, &h)| (fid, h))
+                        .collect();
+                    for (fid, hwnd) in targets {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            guard.pending_reveal_fences.entry(fid)
+                        {
+                            set_window_cloaked(hwnd, true);
+                            e.insert(1);
+                            guard.request_repaint_fence(&ctx, fid);
+                            any_fallback = true;
+                        }
                     }
                 }
                 drop(guard);
@@ -2974,6 +3034,7 @@ impl eframe::App for DeskLiteEguiApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if !self.shutting_down {
+            mark_z_reassert_shutting_down();
             self.shutting_down = true;
             hide_all_fences_immediately();
             self.free_desktop_ctrl.shutdown();
@@ -3198,4 +3259,39 @@ fn main() {
         wg.signal_clean_exit();
     }
     restore_all_desktop_icons();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_fast_free_events_collapses_blank_click_and_dblclk_bursts() {
+        let icon_ev = FreeDesktopEvent::IconClicked {
+            path: "a.lnk".to_string(),
+            ctrl: false,
+            shift: false,
+        };
+        let input = vec![
+            FreeDesktopEvent::BlankClicked,
+            FreeDesktopEvent::BlankClicked,
+            FreeDesktopEvent::BlankDoubleClicked,
+            FreeDesktopEvent::BlankClicked,
+            FreeDesktopEvent::BlankClicked,
+            FreeDesktopEvent::BlankDoubleClicked,
+            icon_ev.clone(),
+            FreeDesktopEvent::BlankClicked,
+        ];
+        let out = dedup_fast_free_events(input);
+        assert_eq!(
+            out,
+            vec![
+                FreeDesktopEvent::BlankClicked,
+                FreeDesktopEvent::BlankDoubleClicked,
+                FreeDesktopEvent::BlankClicked,
+                icon_ev,
+                FreeDesktopEvent::BlankClicked,
+            ]
+        );
+    }
 }

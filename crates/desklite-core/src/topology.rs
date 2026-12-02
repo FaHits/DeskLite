@@ -128,6 +128,28 @@ impl DisplayTopology {
         }
         Rect::new(left, top, right, bottom)
     }
+
+    pub fn virtual_work_area(&self) -> Rect {
+        if self.monitors.is_empty() {
+            return self.virtual_bounds();
+        }
+        let mut left = i32::MAX;
+        let mut top = i32::MAX;
+        let mut right = i32::MIN;
+        let mut bottom = i32::MIN;
+        for m in &self.monitors {
+            left = left.min(m.work_area.left);
+            top = top.min(m.work_area.top);
+            right = right.max(m.work_area.right);
+            bottom = bottom.max(m.work_area.bottom);
+        }
+        let merged = Rect::new(left, top, right, bottom);
+        if merged.is_valid() {
+            merged
+        } else {
+            self.virtual_bounds()
+        }
+    }
 }
 
 fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -239,5 +261,16 @@ mod tests {
         base.work_area = Rect::new(0, 0, 2560, 1440);
         let t2 = DisplayTopology::try_from_monitors(vec![base]).unwrap();
         assert_eq!(t1.key(), t2.key());
+    }
+
+    #[test]
+    fn virtual_work_area_excludes_taskbar_height() {
+        let m1 = mon("DP-1", 0, 0, 2560, 1440, 96, true);
+        let topo = DisplayTopology::try_from_monitors(vec![m1.clone()]).unwrap();
+        let wa = topo.virtual_work_area();
+        assert_eq!(wa, m1.work_area);
+        assert_eq!(wa.bottom, 1392);
+        assert!(wa.bottom < m1.rect.bottom);
+        assert!(wa.bottom < topo.virtual_bounds().bottom);
     }
 }

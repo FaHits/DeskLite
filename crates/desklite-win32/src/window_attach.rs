@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -32,17 +34,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetDesktopWindow, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, HCBT_CREATEWND, HHOOK, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM,
-    HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, OBJID_WINDOW,
-    PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, STYLESTRUCT, SW_HIDE, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WINDOWPOS,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_CREATE, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOVING, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZING, WM_STYLECHANGING, WM_SYSCOMMAND,
-    WM_WINDOWPOSCHANGING, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DLGFRAME, WS_EX_APPWINDOW,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE,
-    WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    HWND_NOTOPMOST, HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
+    OBJID_WINDOW, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, STYLESTRUCT, SW_HIDE,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT,
+    WINDOWPOS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CREATE, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOVING, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCPAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZING, WM_STYLECHANGING,
+    WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DLGFRAME,
+    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU,
 };
 use windows::core::{BOOL, HSTRING, PCSTR, PWSTR, w};
 
@@ -80,8 +84,102 @@ static EXTERNAL_FG_NOTIFY_HWND: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
 static EXTERNAL_FG_NOTIFY_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static RENAME_POPUP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static LAST_SHOW_REASSERT_TICK: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(u64::MAX);
+static LAST_SHOW_REASSERT_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
+static Z_REASSERT_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static UNCLOAK_GENERATION: AtomicUsize = AtomicUsize::new(1);
+static LAST_REASSERT_COMPLETE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_REORDER_EVENT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+static REASSERT_CIRCUIT_BREAKER: ZReassertCircuitBreaker = ZReassertCircuitBreaker::new();
+
+const REASSERT_WINDOW_MS: u64 = 700;
+const REASSERT_MAX_STREAK: u32 = 3;
+const REASSERT_BACKOFF_MS: u64 = 1500;
+const REORDER_POST_REASSERT_COOLDOWN_MS: u64 = 220;
+const REORDER_EVENT_THROTTLE_MS: u64 = 150;
+
+struct ZReassertCircuitBreaker {
+    streak: AtomicU32,
+    last_attempt_ms: AtomicU64,
+    backoff_until_ms: AtomicU64,
+}
+
+impl ZReassertCircuitBreaker {
+    const fn new() -> Self {
+        Self {
+            streak: AtomicU32::new(0),
+            last_attempt_ms: AtomicU64::new(u64::MAX),
+            backoff_until_ms: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn is_in_backoff(&self, now_ms: u64) -> bool {
+        let until = self.backoff_until_ms.load(Ordering::Acquire);
+        until != u64::MAX && now_ms < until
+    }
+
+    fn reset_compliant(&self) {
+        self.streak.store(0, Ordering::Release);
+        self.backoff_until_ms.store(u64::MAX, Ordering::Release);
+    }
+
+    fn record_attempt_and_check_allowed(&self, now_ms: u64) -> bool {
+        if self.is_in_backoff(now_ms) {
+            return false;
+        }
+        let prev_attempt = self.last_attempt_ms.swap(now_ms, Ordering::AcqRel);
+        let next_streak = if elapsed_since_ms(now_ms, prev_attempt)
+            .is_some_and(|elapsed| elapsed < REASSERT_WINDOW_MS)
+        {
+            self.streak.load(Ordering::Acquire).saturating_add(1)
+        } else {
+            1
+        };
+        self.streak.store(next_streak, Ordering::Release);
+        if next_streak > REASSERT_MAX_STREAK {
+            self.backoff_until_ms
+                .store(now_ms.saturating_add(REASSERT_BACKOFF_MS), Ordering::Release);
+            return false;
+        }
+        self.backoff_until_ms.store(u64::MAX, Ordering::Release);
+        true
+    }
+}
+
+fn monotonic_ms() -> u64 {
+    MONOTONIC_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn elapsed_since_ms(now_ms: u64, prev_ms: u64) -> Option<u64> {
+    (prev_ms != u64::MAX).then(|| now_ms.saturating_sub(prev_ms))
+}
+
+/// Marks the desktop Z-order subsystem as shutting down so hooks and async reasserts stop immediately.
+pub fn mark_z_reassert_shutting_down() {
+    Z_REASSERT_SHUTTING_DOWN.store(true, Ordering::Release);
+}
+
+/// Returns the active uncloak generation token used to discard stale `WM_APP_UNCLOAK` messages.
+pub fn current_uncloak_generation() -> usize {
+    UNCLOAK_GENERATION.load(Ordering::Acquire)
+}
+
+/// Advances and returns the active uncloak generation token (e.g. on desktop swap/hide/show transitions).
+pub fn bump_uncloak_generation() -> usize {
+    let prev = UNCLOAK_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let next = prev.wrapping_add(1);
+    if next == 0 {
+        // Reserve 0 for unversioned callers; advance past 0 on wrap.
+        UNCLOAK_GENERATION.store(1, Ordering::Release);
+        1
+    } else {
+        next
+    }
+}
+
+fn is_stale_uncloak_wparam(wparam: WPARAM) -> bool {
+    wparam.0 != 0 && wparam.0 != UNCLOAK_GENERATION.load(Ordering::Acquire)
+}
 
 pub fn set_rename_popup_hwnd(raw: isize) {
     RENAME_POPUP_HWND.store(raw, std::sync::atomic::Ordering::Release);
@@ -261,7 +359,7 @@ pub fn move_window_no_z(raw_hwnd: isize, x: i32, y: i32) {
             y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         )
     };
 }
@@ -278,7 +376,7 @@ pub fn set_window_rect_no_z(raw_hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
             y,
             w.max(1),
             h.max(1),
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         )
     };
 }
@@ -567,13 +665,13 @@ pub fn set_window_cloaked(raw_hwnd: isize, cloaked: bool) {
 }
 
 /// Queues `WM_APP_UNCLOAK` so a window is revealed strictly after the current `SwapBuffers` finishes.
-pub fn post_uncloak_after_swap(raw_hwnd: isize) {
+pub fn post_uncloak_after_swap(raw_hwnd: isize, generation: usize) {
     if raw_hwnd != 0 {
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(raw_hwnd as *mut _)),
                 WM_APP_UNCLOAK,
-                WPARAM(0),
+                WPARAM(generation),
                 LPARAM(0),
             );
         }
@@ -818,6 +916,8 @@ struct DesktopZOrderAnalysis {
     visible_apps_bottom_up: Vec<HWND>,
     is_compliant: bool,
     chain: Vec<isize>,
+    saw_owner: bool,
+    above_owner_set: HashSet<isize>,
 }
 
 #[cfg(test)]
@@ -939,6 +1039,8 @@ unsafe fn analyze_desktop_z_order(live_owner: isize) -> DesktopZOrderAnalysis {
             visible_apps_bottom_up: Vec::new(),
             is_compliant: true,
             chain,
+            saw_owner: false,
+            above_owner_set: HashSet::new(),
         };
     }
 
@@ -961,6 +1063,8 @@ unsafe fn analyze_desktop_z_order(live_owner: isize) -> DesktopZOrderAnalysis {
                 visible_apps_bottom_up: Vec::new(),
                 is_compliant: false,
                 chain,
+                saw_owner: false,
+                above_owner_set: HashSet::new(),
             };
         }
     };
@@ -997,12 +1101,15 @@ unsafe fn analyze_desktop_z_order(live_owner: isize) -> DesktopZOrderAnalysis {
         saw_owner,
         preferred_top,
     );
+    let above_owner_set: HashSet<isize> = above_owner_raws.into_iter().collect();
 
     DesktopZOrderAnalysis {
         live_owner,
         visible_apps_bottom_up: visible_apps_top_down,
         is_compliant,
         chain,
+        saw_owner,
+        above_owner_set,
     }
 }
 
@@ -1053,10 +1160,12 @@ fn apply_z_chain_with_anchors(
     chain: &[isize],
     candidate_anchors: &[isize],
     fallback_anchor: isize,
+    initial_prev: Option<isize>,
     mut place_after: impl FnMut(isize, isize) -> bool,
 ) {
-    let mut prev: Option<isize> = None;
-    for &w in chain {
+    let mut prev: Option<isize> = initial_prev;
+    let start_idx = usize::from(initial_prev.is_some());
+    for &w in chain.iter().skip(start_idx) {
         let placed = if let Some(p) = prev {
             place_after(w, p)
         } else {
@@ -1078,13 +1187,44 @@ fn apply_z_chain_with_anchors(
     }
 }
 
+fn compute_z_chain_plan(
+    visible_app_anchors: Vec<isize>,
+    chain_hwnds: &[isize],
+    saw_owner: bool,
+    above_owner_set: &HashSet<isize>,
+) -> (Vec<isize>, isize, Option<isize>) {
+    if !visible_app_anchors.is_empty() {
+        // Case A: visible app windows exist above WorkerW/Progman -> place beneath the
+        // lowest visible app, falling back only to HWND_BOTTOM (never HWND_NOTOPMOST).
+        (visible_app_anchors, HWND_BOTTOM.0 as isize, None)
+    } else if saw_owner
+        && chain_hwnds
+            .first()
+            .is_some_and(|first| above_owner_set.contains(first))
+    {
+        // Case B (already above owner): keep the leading window in place and chain subsequent
+        // windows behind it without touching HWND_NOTOPMOST or owner Z-order.
+        (Vec::new(), HWND_NOTOPMOST.0 as isize, chain_hwnds.first().copied())
+    } else {
+        // Case B (not yet above owner): place at the top of the non-topmost band.
+        (Vec::new(), HWND_NOTOPMOST.0 as isize, None)
+    }
+}
+
 /// Synchronously verifies and, only if out of layer order, restores the full desktop Z-order
 /// chain (`visible app windows > [Fence_1..k] > FreeDesktop > WorkerW/Progman`) in a single pass.
-pub fn reassert_desktop_z_order_sync() {
-    Z_REASSERT_QUEUED.store(false, std::sync::atomic::Ordering::Release);
+/// Returns `true` if a Z-reorder pass actually executed, or `false` if skipped.
+pub fn reassert_desktop_z_order_sync() -> bool {
+    Z_REASSERT_QUEUED.store(false, Ordering::Release);
+    if Z_REASSERT_SHUTTING_DOWN.load(Ordering::Acquire) {
+        return false;
+    }
     if is_in_size_move() {
-        DEFERRED_Z_AFTER_SIZEMOVE.store(true, std::sync::atomic::Ordering::Release);
-        return;
+        DEFERRED_Z_AFTER_SIZEMOVE.store(true, Ordering::Release);
+        return false;
+    }
+    if REASSERT_CIRCUIT_BREAKER.is_in_backoff(monotonic_ms()) {
+        return false;
     }
 
     let _serial_guard = lock_unpoisoned(Z_REASSERT_LOCK.get_or_init(|| Mutex::new(())));
@@ -1092,12 +1232,17 @@ pub fn reassert_desktop_z_order_sync() {
 
     let live_owner = unsafe { resolve_live_owner(0) };
     if live_owner == 0 {
-        return;
+        return false;
     }
 
     let analysis = unsafe { analyze_desktop_z_order(live_owner) };
     if analysis.is_compliant || analysis.chain.is_empty() {
-        return;
+        REASSERT_CIRCUIT_BREAKER.reset_compliant();
+        return false;
+    }
+
+    if !REASSERT_CIRCUIT_BREAKER.record_attempt_and_check_allowed(monotonic_ms()) {
+        return false;
     }
 
     for &raw in &analysis.chain {
@@ -1115,7 +1260,7 @@ pub fn reassert_desktop_z_order_sync() {
         }
     }
 
-    let mut candidate_anchors: Vec<isize> = analysis
+    let visible_app_anchors: Vec<isize> = analysis
         .visible_apps_bottom_up
         .iter()
         .filter(|&&h| unsafe { IsWindow(Some(h)).as_bool() })
@@ -1127,42 +1272,21 @@ pub fn reassert_desktop_z_order_sync() {
         .copied()
         .filter(|&raw| unsafe { IsWindow(Some(HWND(raw as *mut _))).as_bool() })
         .collect();
-    if candidate_anchors.is_empty() {
-        let chain_set: HashSet<isize> = chain_hwnds.iter().copied().collect();
-        let free_raw = free_desktop_hwnd();
-        let insp_raw = inspector_hwnd();
-        let mut cur = HWND(analysis.live_owner as *mut _);
-        for _ in 0..128 {
-            let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
-                break;
-            };
-            if prev.is_invalid() {
-                break;
-            }
-            let raw = prev.0 as isize;
-            let ex = unsafe { GetWindowLongPtrW(prev, GWL_EXSTYLE) } as u32;
-            let is_ours = chain_set.contains(&raw)
-                || raw == free_raw
-                || raw == insp_raw
-                || unsafe { is_desklite_popup_or_ghost(prev) };
-            if !is_ours
-                && (ex & WS_EX_TOPMOST.0) == 0
-                && unsafe { IsWindowVisible(prev).as_bool() }
-                && !unsafe { is_desktop_shell_class(prev) }
-                && !unsafe { is_wallpaper_host_window(prev) }
-            {
-                candidate_anchors.push(raw);
-                break;
-            }
-            cur = prev;
-        }
+    if chain_hwnds.is_empty() {
+        return false;
     }
-    let fallback_anchor = HWND_BOTTOM.0 as isize;
+    let (candidate_anchors, fallback_anchor, initial_prev) = compute_z_chain_plan(
+        visible_app_anchors,
+        &chain_hwnds,
+        analysis.saw_owner,
+        &analysis.above_owner_set,
+    );
 
     apply_z_chain_with_anchors(
         &chain_hwnds,
         &candidate_anchors,
         fallback_anchor,
+        initial_prev,
         |w_raw, anchor_raw| {
             let w = HWND(w_raw as *mut _);
             let anchor = HWND(anchor_raw as *mut _);
@@ -1178,6 +1302,7 @@ pub fn reassert_desktop_z_order_sync() {
                     SWP_NOMOVE
                         | SWP_NOSIZE
                         | SWP_NOACTIVATE
+                        | SWP_NOOWNERZORDER
                         | SWP_NOSENDCHANGING
                         | SWP_ASYNCWINDOWPOS,
                 )
@@ -1185,6 +1310,9 @@ pub fn reassert_desktop_z_order_sync() {
             .is_ok()
         },
     );
+
+    LAST_REASSERT_COMPLETE_MS.store(monotonic_ms(), Ordering::Release);
+    true
 }
 
 fn has_sibling_fence_above(
@@ -1299,9 +1427,9 @@ unsafe fn find_desktop_layer_anchor(
     if is_free {
         last_bucket_fence
             .or(last_visible_app)
-            .unwrap_or(HWND_BOTTOM)
+            .unwrap_or(HWND_NOTOPMOST)
     } else {
-        last_visible_app.unwrap_or(HWND_BOTTOM)
+        last_visible_app.unwrap_or(HWND_NOTOPMOST)
     }
 }
 
@@ -1380,6 +1508,9 @@ unsafe extern "system" fn desktop_z_win_event_proc(
     _event_thread: u32,
     event_time: u32,
 ) {
+    if Z_REASSERT_SHUTTING_DOWN.load(Ordering::Acquire) {
+        return;
+    }
     if event == EVENT_SYSTEM_FOREGROUND && !hwnd.is_invalid() {
         let raw = hwnd.0 as isize;
         let is_ours = is_free_desktop_hwnd(raw)
@@ -1464,6 +1595,21 @@ unsafe extern "system" fn desktop_z_win_event_proc(
         if !is_desktop_root && !unsafe { is_desktop_shell_class(hwnd) } {
             return;
         }
+        let now_ms = monotonic_ms();
+        let last_complete = LAST_REASSERT_COMPLETE_MS.load(Ordering::Acquire);
+        if elapsed_since_ms(now_ms, last_complete)
+            .is_some_and(|e| e < REORDER_POST_REASSERT_COOLDOWN_MS)
+        {
+            return;
+        }
+        let prev_reorder = LAST_REORDER_EVENT_MS.load(Ordering::Acquire);
+        if elapsed_since_ms(now_ms, prev_reorder).is_some_and(|e| e < REORDER_EVENT_THROTTLE_MS) {
+            return;
+        }
+        LAST_REORDER_EVENT_MS.store(now_ms, Ordering::Release);
+        if unsafe { are_desktop_windows_in_layer() } {
+            return;
+        }
     }
     post_reassert_all_fences_z();
 }
@@ -1503,6 +1649,9 @@ pub fn install_desktop_z_win_event_hooks() -> DesktopZHookGuard {
 /// `set_z_reassert_notify_target` has been configured, multiple triggers coalesce into a single
 /// helper-window message so `[Fence_1..k, FreeDesktop]` reorder atomically in one sequence.
 pub fn post_reassert_all_fences_z() {
+    if Z_REASSERT_SHUTTING_DOWN.load(Ordering::Acquire) {
+        return;
+    }
     if is_in_size_move() {
         DEFERRED_Z_AFTER_SIZEMOVE.store(true, std::sync::atomic::Ordering::Release);
         return;
@@ -1659,6 +1808,9 @@ unsafe extern "system" fn bottom_subclass_proc(
         return LRESULT(0);
     }
     if msg == WM_APP_UNCLOAK {
+        if is_stale_uncloak_wparam(wparam) {
+            return LRESULT(0);
+        }
         if !is_free_desktop_hwnd(hwnd.0 as isize) && unsafe { IsWindowVisible(hwnd).as_bool() } {
             lock_unpoisoned(pending_cloak_hwnds()).remove(&(hwnd.0 as isize));
             unsafe { set_window_cloaked_hwnd(hwnd, false) };
@@ -1802,6 +1954,7 @@ unsafe extern "system" fn bottom_subclass_proc(
 
     if msg == WM_WINDOWPOSCHANGING {
         let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+        wp.flags |= SWP_NOOWNERZORDER;
         if REASSERTING_HWND.load(std::sync::atomic::Ordering::Acquire) == (hwnd.0 as isize) {
             // Coordinated Z-order pass is positioning this window explicitly.
         } else if owner_hwnd != 0 {
@@ -1809,9 +1962,9 @@ unsafe extern "system" fn bottom_subclass_proc(
             let changing_z = (wp.flags & SWP_NOZORDER).0 == 0;
             if changing_z || wants_top {
                 if is_in_size_move() {
-                    wp.flags |= SWP_NOZORDER;
+                    wp.flags |= SWP_NOZORDER | SWP_NOOWNERZORDER;
                     if wants_top {
-                        wp.hwndInsertAfter = HWND_BOTTOM;
+                        wp.hwndInsertAfter = HWND_NOTOPMOST;
                     }
                     DEFERRED_Z_AFTER_SIZEMOVE.store(true, std::sync::atomic::Ordering::Release);
                 } else {
@@ -1826,7 +1979,7 @@ unsafe extern "system" fn bottom_subclass_proc(
                     let already_ok = !wants_top
                         && unsafe { is_strictly_in_desktop_layer(hwnd, live_owner, &fence_hwnds) };
                     if already_ok {
-                        wp.flags |= SWP_NOZORDER;
+                        wp.flags |= SWP_NOZORDER | SWP_NOOWNERZORDER;
                     } else {
                         let anchor =
                             unsafe { find_desktop_layer_anchor(hwnd, live_owner, &fence_hwnds) };
@@ -1834,9 +1987,9 @@ unsafe extern "system" fn bottom_subclass_proc(
                             wp.flags &= !SWP_NOZORDER;
                             wp.hwndInsertAfter = anchor;
                         } else {
-                            wp.flags |= SWP_NOZORDER;
+                            wp.flags |= SWP_NOZORDER | SWP_NOOWNERZORDER;
                             if wants_top {
-                                wp.hwndInsertAfter = HWND_BOTTOM;
+                                wp.hwndInsertAfter = HWND_NOTOPMOST;
                             }
                         }
                         post_reassert_all_fences_z();
@@ -1926,7 +2079,12 @@ pub fn strip_alt_tab_from_host(raw_hwnd: isize) -> bool {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_NOOWNERZORDER
+                    | SWP_FRAMECHANGED,
             );
         }
         if let Some(tree) = probe_desktop_window_tree() {
@@ -2067,7 +2225,7 @@ pub fn attach_desktop_owner_and_rounded_corners(raw_hwnd: isize) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
     }
 }
@@ -2113,7 +2271,7 @@ pub fn attach_free_desktop_canvas(raw_hwnd: isize) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
     }
     post_reassert_all_fences_z();
@@ -2141,6 +2299,9 @@ unsafe extern "system" fn inspector_subclass_proc(
         return LRESULT(0);
     }
     if msg == WM_APP_UNCLOAK {
+        if is_stale_uncloak_wparam(wparam) {
+            return LRESULT(0);
+        }
         if unsafe { IsWindowVisible(hwnd).as_bool() } {
             lock_unpoisoned(pending_cloak_hwnds()).remove(&(hwnd.0 as isize));
             unsafe { set_window_cloaked_hwnd(hwnd, false) };
@@ -2219,7 +2380,12 @@ pub fn style_floating_inspector_window(raw_hwnd: isize) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_NOOWNERZORDER
+                | SWP_FRAMECHANGED,
         );
     }
 }
@@ -2295,8 +2461,6 @@ mod tests {
 
     #[test]
     fn apply_z_chain_skips_failing_anchors_and_never_promotes_on_err() {
-        use windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST;
-
         let fallback = HWND_BOTTOM.0 as isize;
         let notopmost = HWND_NOTOPMOST.0 as isize;
         let top = HWND_TOP.0 as isize;
@@ -2304,24 +2468,119 @@ mod tests {
         let mut placements: Vec<(isize, isize)> = Vec::new();
         // Candidate 500 fails; candidate 501 succeeds. Fence 102 fails once; fence 103 must
         // still attach after fence 101 (never advancing prev to failed 102).
-        apply_z_chain_with_anchors(&[101, 102, 103, 200], &[500, 501], fallback, |w, anchor| {
-            placements.push((w, anchor));
-            assert_ne!(anchor, top);
-            assert_ne!(anchor, notopmost);
-            anchor != 500 && w != 102
-        });
+        apply_z_chain_with_anchors(
+            &[101, 102, 103, 200],
+            &[500, 501],
+            fallback,
+            None,
+            |w, anchor| {
+                placements.push((w, anchor));
+                assert_ne!(anchor, top);
+                assert_ne!(anchor, notopmost);
+                anchor != 500 && w != 102
+            },
+        );
         assert_eq!(
             placements,
             vec![(101, 500), (101, 501), (102, 101), (103, 101), (200, 103)]
         );
 
         let mut empty_placements: Vec<(isize, isize)> = Vec::new();
-        apply_z_chain_with_anchors(&[101, 200], &[], fallback, |w, anchor| {
+        apply_z_chain_with_anchors(&[101, 200], &[], fallback, None, |w, anchor| {
             empty_placements.push((w, anchor));
             assert_ne!(anchor, top);
             assert_ne!(anchor, notopmost);
             true
         });
         assert_eq!(empty_placements, vec![(101, fallback), (200, 101)]);
+
+        // Case B1: initial_prev keeps chain[0] in place and only chains subsequent windows after it.
+        let mut keep_first_placements: Vec<(isize, isize)> = Vec::new();
+        apply_z_chain_with_anchors(
+            &[101, 102, 200],
+            &[],
+            notopmost,
+            Some(101),
+            |w, anchor| {
+                keep_first_placements.push((w, anchor));
+                assert_ne!(anchor, top);
+                assert_ne!(anchor, notopmost);
+                true
+            },
+        );
+        assert_eq!(keep_first_placements, vec![(102, 101), (200, 102)]);
+    }
+
+    #[test]
+    fn compute_z_chain_plan_distinguishes_case_a_and_case_b() {
+        let bottom = HWND_BOTTOM.0 as isize;
+        let notopmost = HWND_NOTOPMOST.0 as isize;
+
+        // Case A: visible apps exist -> fallback is HWND_BOTTOM, never HWND_NOTOPMOST, no initial_prev.
+        let (anchors, fallback, initial_prev) =
+            compute_z_chain_plan(vec![500], &[101, 200], true, &HashSet::from([101, 200]));
+        assert_eq!(anchors, vec![500]);
+        assert_eq!(fallback, bottom);
+        assert_eq!(initial_prev, None);
+
+        // Case B1: no visible apps, leading window already above owner -> keep first in place.
+        let (anchors, fallback, initial_prev) =
+            compute_z_chain_plan(vec![], &[101, 200], true, &HashSet::from([101]));
+        assert!(anchors.is_empty());
+        assert_eq!(fallback, notopmost);
+        assert_eq!(initial_prev, Some(101));
+
+        // Case B2: no visible apps, leading window not above owner -> fall back to HWND_NOTOPMOST.
+        let (anchors, fallback, initial_prev) =
+            compute_z_chain_plan(vec![], &[101, 200], false, &HashSet::from([101]));
+        assert!(anchors.is_empty());
+        assert_eq!(fallback, notopmost);
+        assert_eq!(initial_prev, None);
+
+        let (anchors, fallback, initial_prev) =
+            compute_z_chain_plan(vec![], &[101, 200], true, &HashSet::from([200]));
+        assert!(anchors.is_empty());
+        assert_eq!(fallback, notopmost);
+        assert_eq!(initial_prev, None);
+    }
+
+    #[test]
+    fn reassert_circuit_breaker_trips_after_burst_and_recovers_after_backoff() {
+        let cb = ZReassertCircuitBreaker::new();
+
+        // 3 fast attempts within 700ms are allowed; 4th trips 1500ms backoff.
+        assert!(cb.record_attempt_and_check_allowed(1_000));
+        assert!(cb.record_attempt_and_check_allowed(1_200));
+        assert!(cb.record_attempt_and_check_allowed(1_400));
+        assert!(!cb.record_attempt_and_check_allowed(1_600));
+        assert!(cb.is_in_backoff(1_600 + 1_499));
+        assert!(!cb.record_attempt_and_check_allowed(2_000));
+
+        // Once 1500ms backoff expires (t >= 3100), attempts are allowed again and streak resets.
+        assert!(!cb.is_in_backoff(3_100));
+        assert!(cb.record_attempt_and_check_allowed(3_100));
+        assert!(cb.record_attempt_and_check_allowed(3_200));
+        assert!(cb.record_attempt_and_check_allowed(3_300));
+
+        // Compliant reset clears streak even after near-threshold burst.
+        cb.reset_compliant();
+        assert!(cb.record_attempt_and_check_allowed(3_350));
+        assert!(cb.record_attempt_and_check_allowed(3_400));
+        assert!(cb.record_attempt_and_check_allowed(3_450));
+    }
+
+    #[test]
+    fn uncloak_generation_advances_and_rejects_stale_wparam() {
+        let g1 = bump_uncloak_generation();
+        assert_ne!(g1, 0);
+        assert_eq!(current_uncloak_generation(), g1);
+        assert!(!is_stale_uncloak_wparam(WPARAM(0)));
+        assert!(!is_stale_uncloak_wparam(WPARAM(g1)));
+
+        let g2 = bump_uncloak_generation();
+        assert_ne!(g2, g1);
+        assert_ne!(g2, 0);
+        assert!(is_stale_uncloak_wparam(WPARAM(g1)));
+        assert!(!is_stale_uncloak_wparam(WPARAM(g2)));
     }
 }

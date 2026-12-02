@@ -370,6 +370,9 @@ pub struct SharedFenceState {
     pub type_ahead: HashMap<i32, (String, Instant)>,
     pub toast_msg: HashMap<i32, (String, Instant)>,
     pub last_title_click: HashMap<i32, Instant>,
+    pub last_hide_toggle_at: Option<Instant>,
+    pub last_collapse_toggle_at: HashMap<i32, Instant>,
+    pub last_launch_by_path: HashMap<String, Instant>,
     pub dragging_from_fence: Option<DragSourceState>,
     pub active_async_drag: Option<AsyncDragSession>,
     pub drag_notify_hwnd: Option<isize>,
@@ -451,6 +454,9 @@ impl SharedFenceState {
             type_ahead: HashMap::new(),
             toast_msg: HashMap::new(),
             last_title_click: HashMap::new(),
+            last_hide_toggle_at: None,
+            last_collapse_toggle_at: HashMap::new(),
+            last_launch_by_path: HashMap::new(),
             dragging_from_fence: None,
             active_async_drag: None,
             drag_notify_hwnd: None,
@@ -766,7 +772,7 @@ impl SharedFenceState {
             .filter(|(_, at)| at.elapsed() < Duration::from_millis(1200))
             .map(|(msg, _)| msg.clone());
         FreeDesktopSnapshot {
-            virtual_bounds: self.topology.virtual_bounds(),
+            virtual_bounds: self.topology.virtual_work_area(),
             cell_size,
             hide_all_fences: self.config.hide_all_fences,
             icons,
@@ -1034,6 +1040,51 @@ impl SharedFenceState {
         self.builder_rects.insert(fence_id, (rect, collapsed));
     }
 
+    pub fn allow_hide_toggle(&mut self, min_interval_ms: u64) -> bool {
+        let now = Instant::now();
+        if self.last_hide_toggle_at.is_some_and(|prev| {
+            now.saturating_duration_since(prev) < Duration::from_millis(min_interval_ms)
+        }) {
+            return false;
+        }
+        self.last_hide_toggle_at = Some(now);
+        true
+    }
+
+    pub fn allow_collapse_toggle(&mut self, fence_id: i32) -> bool {
+        let now = Instant::now();
+        if self
+            .last_collapse_toggle_at
+            .get(&fence_id)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < Duration::from_millis(140))
+        {
+            return false;
+        }
+        self.last_collapse_toggle_at.insert(fence_id, now);
+        true
+    }
+
+    pub fn allow_launch_path(&mut self, path: &str) -> bool {
+        let key = normalize_path_key(path);
+        if key.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        if self
+            .last_launch_by_path
+            .get(&key)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < Duration::from_millis(600))
+        {
+            return false;
+        }
+        if self.last_launch_by_path.len() > 64 {
+            self.last_launch_by_path
+                .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(5));
+        }
+        self.last_launch_by_path.insert(key, now);
+        true
+    }
+
     pub fn sync_builder_rects_from_config(&mut self) {
         self.builder_rects = self
             .config
@@ -1060,6 +1111,8 @@ impl SharedFenceState {
         self.type_ahead.retain(|id, _| active_ids.contains(id));
         self.toast_msg.retain(|id, _| active_ids.contains(id));
         self.last_title_click.retain(|id, _| active_ids.contains(id));
+        self.last_collapse_toggle_at
+            .retain(|id, _| active_ids.contains(id));
         self.last_focused_fences.retain(|id, _| active_ids.contains(id));
         self.pending_repaint_fences.retain(|id| active_ids.contains(id));
         self.pending_reveal_fences.retain(|id, _| active_ids.contains(id));
@@ -2089,5 +2142,33 @@ mod tests {
             .find(|ic| ic.id == clsid)
             .expect("virtual shell icon remains on free desktop");
         assert_ne!(updated.pos, Point { x: 20, y: 20 });
+    }
+
+    #[test]
+    fn high_cps_cooldowns_and_snapshot_work_area() {
+        let mut st = test_state(vec![]);
+        let snap = st.build_free_desktop_snapshot();
+        assert_eq!(snap.virtual_bounds, Rect::new(0, 0, 1920, 1040));
+
+        assert!(st.allow_hide_toggle(180));
+        assert!(!st.allow_hide_toggle(180));
+        st.last_hide_toggle_at = Some(Instant::now() - Duration::from_millis(200));
+        assert!(st.allow_hide_toggle(180));
+
+        assert!(st.allow_collapse_toggle(42));
+        assert!(!st.allow_collapse_toggle(42));
+        assert!(st.allow_collapse_toggle(43));
+        st.last_collapse_toggle_at
+            .insert(42, Instant::now() - Duration::from_millis(150));
+        assert!(st.allow_collapse_toggle(42));
+
+        let target = r"C:\Users\Demo\Desktop\app.lnk";
+        assert!(st.allow_launch_path(target));
+        assert!(!st.allow_launch_path(r"c:\users\demo\desktop\APP.lnk"));
+        st.last_launch_by_path.insert(
+            normalize_path_key(target),
+            Instant::now() - Duration::from_millis(650),
+        );
+        assert!(st.allow_launch_path(target));
     }
 }

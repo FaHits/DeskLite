@@ -2024,7 +2024,10 @@ pub fn render_fence_viewport(
     if let Some(step) = reveal_step
         && my_hwnd != 0
     {
-        if step > 0 {
+        let hide_all_now = lock_unpoisoned(shared).config.hide_all_fences;
+        if hide_all_now {
+            lock_unpoisoned(shared).pending_reveal_fences.remove(&fence_id);
+        } else if step > 0 {
             let target_h = if spec.collapsed {
                 (COLLAPSED_HEIGHT * ppp).round() as i32
             } else {
@@ -2051,9 +2054,10 @@ pub fn render_fence_viewport(
                 .insert(fence_id, step - 1);
             ctx.request_repaint();
         } else {
+            let uncloak_gen = desklite_win32::current_uncloak_generation();
             lock_unpoisoned(shared).pending_reveal_fences.remove(&fence_id);
             desklite_win32::post_reassert_all_fences_z();
-            desklite_win32::post_uncloak_after_swap(my_hwnd);
+            desklite_win32::post_uncloak_after_swap(my_hwnd, uncloak_gen);
             ctx.request_repaint_of(ViewportId::ROOT);
         }
     }
