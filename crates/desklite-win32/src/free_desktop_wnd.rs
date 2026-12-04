@@ -68,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, HMENU, HTCLIENT, IDC_ARROW, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, ShowWindowAsync, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_ACTIVATE,
     WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT,
     WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
@@ -1508,7 +1508,7 @@ impl WindowState {
                     bounds.top,
                     bounds.width().max(1),
                     bounds.height().max(1),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 )
             };
         }

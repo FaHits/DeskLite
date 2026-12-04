@@ -28,8 +28,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_ROOT, GWL_STYLE, GetAncestor,
     GetClassNameW, GetDesktopWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOW, SendMessageW, ShowWindow, WM_COMMAND,
-    WS_VISIBLE,
+    IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOW, SendMessageW, ShowWindow, ShowWindowAsync,
+    WM_COMMAND, WS_VISIBLE,
 };
 use windows::core::{BOOL, HSTRING, w};
 
@@ -580,18 +580,22 @@ pub fn set_shell_desktop_icons_visible(visible: bool) -> bool {
     let Some(tree) = probe_desktop_window_tree() else {
         return false;
     };
-    let cmd = if visible { SW_SHOW } else { SW_HIDE };
     unsafe {
-        let _ = ShowWindow(tree.shell_def_view, cmd);
-        if visible {
-            let lv_style = GetWindowLongPtrW(tree.list_view, GWL_STYLE) as u32;
-            if (lv_style & WS_VISIBLE.0) == 0 {
-                let _ = ShowWindow(tree.list_view, SW_SHOW);
+        let already_vis = IsWindowVisible(tree.shell_def_view).as_bool();
+        if !visible {
+            if !already_vis {
+                return true;
             }
-        } else if IsWindowVisible(tree.shell_def_view).as_bool() {
-            let _ = ShowWindow(tree.list_view, SW_HIDE);
+            let _ = ShowWindowAsync(tree.shell_def_view, SW_HIDE);
+            let _ = ShowWindowAsync(tree.list_view, SW_HIDE);
+            return !IsWindowVisible(tree.shell_def_view).as_bool();
         }
-        IsWindowVisible(tree.shell_def_view).as_bool() == visible
+        let _ = ShowWindow(tree.shell_def_view, SW_SHOW);
+        let lv_style = GetWindowLongPtrW(tree.list_view, GWL_STYLE) as u32;
+        if (lv_style & WS_VISIBLE.0) == 0 {
+            let _ = ShowWindow(tree.list_view, SW_SHOW);
+        }
+        IsWindowVisible(tree.shell_def_view).as_bool()
     }
 }
 

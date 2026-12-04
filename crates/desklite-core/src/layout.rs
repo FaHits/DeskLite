@@ -772,16 +772,21 @@ impl NativeLayoutConfig {
     ) -> Result<MigrationReport, TopologyError> {
         let key = topology.key().clone();
         let monitors = topology.monitors();
-        let existing_snapshot = self.snapshots.get(&key).cloned();
+        let exact_snapshot = self.snapshots.get(&key).cloned();
+        let existing_snapshot = exact_snapshot.or_else(|| {
+            find_compatible_snapshot(&self.snapshots, monitors)
+        });
         let restored_from_snapshot = existing_snapshot.is_some();
         let source_snapshot = if restored_from_snapshot {
             None
         } else {
-            self.active_topology
+            let active_snap = self
+                .active_topology
                 .as_ref()
                 .and_then(|k| self.snapshots.get(k))
                 .filter(|s| !s.monitors.is_empty())
-                .cloned()
+                .cloned();
+            select_clean_source_snapshot(active_snap.as_ref(), &self.snapshots, monitors.len())
         };
 
         let mut clamped_fences = 0usize;
@@ -854,6 +859,92 @@ impl NativeLayoutConfig {
     }
 }
 
+fn is_shrunk_dummy_monitor(
+    src_mon: &MonitorDescriptor,
+    dst_mon: &MonitorDescriptor,
+    dst_count: usize,
+) -> bool {
+    dst_count > 1
+        && !dst_mon.is_primary
+        && dst_mon.rect.width() <= 1024
+        && dst_mon.rect.height() <= 768
+        && (src_mon.rect.width() >= dst_mon.rect.width().saturating_mul(2)
+            || src_mon.rect.height().saturating_mul(2) >= dst_mon.rect.height().saturating_mul(3))
+}
+
+fn has_dummy_secondary_monitor(monitors: &[MonitorDescriptor]) -> bool {
+    let has_large_primary = monitors
+        .iter()
+        .any(|m| m.is_primary && m.rect.width() >= 1600);
+    monitors.len() > 1
+        && has_large_primary
+        && monitors
+            .iter()
+            .any(|m| !m.is_primary && m.rect.width() <= 1024 && m.rect.height() <= 768)
+}
+
+fn monitors_match_geometry_and_name(a: &[MonitorDescriptor], b: &[MonitorDescriptor]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(ma, mb)| {
+            ma.rect == mb.rect
+                && ma.work_area == mb.work_area
+                && ma.dpi_x == mb.dpi_x
+                && ma.dpi_y == mb.dpi_y
+                && ma.is_primary == mb.is_primary
+                && ma.friendly_name.eq_ignore_ascii_case(&mb.friendly_name)
+        })
+}
+
+fn find_compatible_snapshot(
+    snapshots: &BTreeMap<TopologyKey, TopologySnapshot>,
+    monitors: &[MonitorDescriptor],
+) -> Option<TopologySnapshot> {
+    snapshots
+        .values()
+        .filter(|snap| monitors_match_geometry_and_name(&snap.monitors, monitors))
+        .max_by_key(|snap| {
+            let has_hardware_key = snap
+                .monitors
+                .iter()
+                .filter(|m| m.device_key.starts_with(r"\\?\DISPLAY#"))
+                .count();
+            (has_hardware_key, snap.fences.len())
+        })
+        .cloned()
+}
+
+fn select_clean_source_snapshot(
+    active_snap: Option<&TopologySnapshot>,
+    snapshots: &BTreeMap<TopologyKey, TopologySnapshot>,
+    dst_monitor_count: usize,
+) -> Option<TopologySnapshot> {
+    if let Some(snap) = active_snap
+        && !has_dummy_secondary_monitor(&snap.monitors)
+    {
+        return Some(snap.clone());
+    }
+    let clean = snapshots
+        .values()
+        .filter(|s| !s.monitors.is_empty() && !has_dummy_secondary_monitor(&s.monitors))
+        .max_by_key(|s| {
+            let exact_count = usize::from(s.monitors.len() == dst_monitor_count);
+            let single_primary = usize::from(s.monitors.len() == 1);
+            let area: i64 = s
+                .monitors
+                .iter()
+                .map(|m| i64::from(m.work_area.width().max(0)) * i64::from(m.work_area.height().max(0)))
+                .sum();
+            let hardware_keys = s
+                .monitors
+                .iter()
+                .filter(|m| m.device_key.starts_with(r"\\?\DISPLAY#"))
+                .count();
+            (exact_count, single_primary, hardware_keys, area)
+        })
+        .cloned();
+    clean.or_else(|| active_snap.cloned())
+}
+
 fn reindex_fence_items(items: &mut [FenceItem]) {
     for (idx, item) in items.iter_mut().enumerate() {
         item.order = idx as i32;
@@ -865,6 +956,28 @@ fn scale_by_dpi(value: i32, dst_dpi: u32, src_dpi: u32) -> i32 {
         return value;
     }
     (f64::from(value) * (f64::from(dst_dpi) / f64::from(src_dpi))).round() as i32
+}
+
+fn find_matching_or_primary_monitor<'a>(
+    src_mon: &MonitorDescriptor,
+    src_count: usize,
+    dst_monitors: &'a [MonitorDescriptor],
+) -> Option<&'a MonitorDescriptor> {
+    if let Some(matched) = dst_monitors.iter().find(|m| {
+        m.device_key == src_mon.device_key
+            && !is_shrunk_dummy_monitor(src_mon, m, dst_monitors.len())
+    }) {
+        return Some(matched);
+    }
+    if src_count == 1 || src_mon.is_primary {
+        return Some(
+            dst_monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .unwrap_or(&dst_monitors[0]),
+        );
+    }
+    None
 }
 
 fn migrate_rect_for_unseen_topology(
@@ -879,22 +992,69 @@ fn migrate_rect_for_unseen_topology(
     let src_dpi_x = src_mon.dpi_x.max(96);
     let src_dpi_y = src_mon.dpi_y.max(96);
 
-    if let Some(target) = dst_monitors
-        .iter()
-        .find(|m| m.device_key == src_mon.device_key)
+    if let Some(target) = find_matching_or_primary_monitor(src_mon, src_monitors.len(), dst_monitors)
     {
         let dst_dpi_x = target.dpi_x.max(96);
         let dst_dpi_y = target.dpi_y.max(96);
-        let rel_x = scale_by_dpi(rect.left - src_mon.work_area.left, dst_dpi_x, src_dpi_x);
-        let rel_y = scale_by_dpi(rect.top - src_mon.work_area.top, dst_dpi_y, src_dpi_y);
-        let scaled_w = scale_by_dpi(rect.width(), dst_dpi_x, src_dpi_x).max(MIN_FENCE_WIDTH);
-        let scaled_h = scale_by_dpi(rect.height(), dst_dpi_y, src_dpi_y).max(MIN_FENCE_HEIGHT);
-        let mapped = Rect::new(
-            target.work_area.left + rel_x,
-            target.work_area.top + rel_y,
-            target.work_area.left + rel_x + scaled_w,
-            target.work_area.top + rel_y + scaled_h,
-        );
+        let src_w = src_mon.work_area.width().max(1);
+        let src_h = src_mon.work_area.height().max(1);
+        let dst_w = target.work_area.width().max(1);
+        let dst_h = target.work_area.height().max(1);
+
+        let expected_w = scale_by_dpi(src_w, dst_dpi_x, src_dpi_x);
+        let expected_h = scale_by_dpi(src_h, dst_dpi_y, src_dpi_y);
+
+        let (new_left, new_w) =
+            if target.work_area == src_mon.work_area && dst_dpi_x == src_dpi_x {
+                let w = rect.width().max(MIN_FENCE_WIDTH);
+                (target.work_area.left + (rect.left - src_mon.work_area.left), w)
+            } else if dst_w >= expected_w {
+                let w = scale_by_dpi(rect.width(), dst_dpi_x, src_dpi_x).max(MIN_FENCE_WIDTH);
+                let center_rel_x = rect.center().x - src_mon.work_area.left;
+                let left = if center_rel_x > src_w / 2 {
+                    let right_margin = src_mon.work_area.right - rect.right;
+                    target.work_area.right - scale_by_dpi(right_margin, dst_dpi_x, src_dpi_x) - w
+                } else {
+                    let rel_x =
+                        scale_by_dpi(rect.left - src_mon.work_area.left, dst_dpi_x, src_dpi_x);
+                    target.work_area.left + rel_x
+                };
+                (left, w)
+            } else {
+                let rx = f64::from(dst_w) / f64::from(src_w);
+                let left = target.work_area.left
+                    + (f64::from(rect.left - src_mon.work_area.left) * rx).round() as i32;
+                let w = ((f64::from(rect.width()) * rx).round() as i32).max(MIN_FENCE_WIDTH);
+                (left, w)
+            };
+
+        let (new_top, new_h) =
+            if target.work_area == src_mon.work_area && dst_dpi_y == src_dpi_y {
+                let h = rect.height().max(MIN_FENCE_HEIGHT);
+                (target.work_area.top + (rect.top - src_mon.work_area.top), h)
+            } else if dst_h >= expected_h {
+                let h = scale_by_dpi(rect.height(), dst_dpi_y, src_dpi_y).max(MIN_FENCE_HEIGHT);
+                let center_rel_y = rect.center().y - src_mon.work_area.top;
+                let bottom_margin = src_mon.work_area.bottom - rect.bottom;
+                let top = if bottom_margin <= 48 && center_rel_y > src_h / 2 {
+                    target.work_area.bottom
+                        - scale_by_dpi(bottom_margin, dst_dpi_y, src_dpi_y)
+                        - h
+                } else {
+                    let rel_y =
+                        scale_by_dpi(rect.top - src_mon.work_area.top, dst_dpi_y, src_dpi_y);
+                    target.work_area.top + rel_y
+                };
+                (top, h)
+            } else {
+                let ry = f64::from(dst_h) / f64::from(src_h);
+                let top = target.work_area.top
+                    + (f64::from(rect.top - src_mon.work_area.top) * ry).round() as i32;
+                let h = ((f64::from(rect.height()) * ry).round() as i32).max(MIN_FENCE_HEIGHT);
+                (top, h)
+            };
+
+        let mapped = Rect::new(new_left, new_top, new_left + new_w, new_top + new_h);
         return Ok(clamp_rect_to_work_area(mapped, target.work_area));
     }
 
@@ -903,12 +1063,7 @@ fn migrate_rect_for_unseen_topology(
         scale_by_dpi(rect.width(), nearest_dst.dpi_x.max(96), src_dpi_x).max(MIN_FENCE_WIDTH);
     let scaled_h =
         scale_by_dpi(rect.height(), nearest_dst.dpi_y.max(96), src_dpi_y).max(MIN_FENCE_HEIGHT);
-    let candidate = Rect::new(
-        rect.left,
-        rect.top,
-        rect.left + scaled_w,
-        rect.top + scaled_h,
-    );
+    let candidate = Rect::new(rect.left, rect.top, rect.left + scaled_w, rect.top + scaled_h);
     clamp_rect_to_monitors(candidate, dst_monitors)
 }
 
@@ -922,25 +1077,33 @@ fn migrate_point_for_unseen_topology(
         return Err(TopologyError::EmptyTransient);
     }
     let src_mon = nearest_monitor(pt, src_monitors);
-    if let Some(target) = dst_monitors
-        .iter()
-        .find(|m| m.device_key == src_mon.device_key)
+    if let Some(target) = find_matching_or_primary_monitor(src_mon, src_monitors.len(), dst_monitors)
     {
-        let rel_x = scale_by_dpi(
-            pt.x - src_mon.work_area.left,
-            target.dpi_x.max(96),
-            src_mon.dpi_x.max(96),
-        );
-        let rel_y = scale_by_dpi(
-            pt.y - src_mon.work_area.top,
-            target.dpi_y.max(96),
-            src_mon.dpi_y.max(96),
-        );
-        let mapped = Point {
-            x: target.work_area.left + rel_x,
-            y: target.work_area.top + rel_y,
+        let src_dpi_x = src_mon.dpi_x.max(96);
+        let src_dpi_y = src_mon.dpi_y.max(96);
+        let dst_dpi_x = target.dpi_x.max(96);
+        let dst_dpi_y = target.dpi_y.max(96);
+        let src_w = src_mon.work_area.width().max(1);
+        let src_h = src_mon.work_area.height().max(1);
+        let dst_w = target.work_area.width().max(1);
+        let dst_h = target.work_area.height().max(1);
+
+        let x = if dst_w >= scale_by_dpi(src_w, dst_dpi_x, src_dpi_x) {
+            target.work_area.left
+                + scale_by_dpi(pt.x - src_mon.work_area.left, dst_dpi_x, src_dpi_x)
+        } else {
+            let rx = f64::from(dst_w) / f64::from(src_w);
+            target.work_area.left
+                + (f64::from(pt.x - src_mon.work_area.left) * rx).round() as i32
         };
-        return clamp_point_to_monitors(mapped, icon_margin, std::slice::from_ref(target));
+        let y = if dst_h >= scale_by_dpi(src_h, dst_dpi_y, src_dpi_y) {
+            target.work_area.top
+                + scale_by_dpi(pt.y - src_mon.work_area.top, dst_dpi_y, src_dpi_y)
+        } else {
+            let ry = f64::from(dst_h) / f64::from(src_h);
+            target.work_area.top + (f64::from(pt.y - src_mon.work_area.top) * ry).round() as i32
+        };
+        return clamp_point_to_monitors(Point { x, y }, icon_margin, std::slice::from_ref(target));
     }
     clamp_point_to_monitors(pt, icon_margin, dst_monitors)
 }
@@ -1247,5 +1410,162 @@ mod tests {
         assert_eq!(parsed.fences[0].backdrop_alpha, DEFAULT_BACKDROP_ALPHA);
         assert_eq!(parsed.preferences, LayoutPreferences::default());
         assert_eq!(parsed.next_fence_id(), 102);
+    }
+
+    #[test]
+    fn uu_remote_transient_dummy_secondary_does_not_squash_fences() {
+        let m_phys = MonitorDescriptor {
+            device_key: r"\\?\DISPLAY#SKG27C3#real".into(),
+            friendly_name: "Q27 Plus".into(),
+            rect: Rect::new(0, 0, 2560, 1440),
+            work_area: Rect::new(0, 0, 2560, 1392),
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        let topo_phys = DisplayTopology::try_from_monitors(vec![m_phys]).unwrap();
+
+        let m_uu_primary = MonitorDescriptor {
+            device_key: r"\\?\DISPLAY#DELD0E6#uu".into(),
+            friendly_name: "S2719DGF".into(),
+            rect: Rect::new(0, 0, 2622, 1206),
+            work_area: Rect::new(0, 0, 2622, 1158),
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        let m_dummy_secondary = MonitorDescriptor {
+            device_key: r"\\?\DISPLAY#SKG27C3#real".into(),
+            friendly_name: "Q27 Plus".into(),
+            rect: Rect::new(-1024, 0, 0, 768),
+            work_area: Rect::new(-1024, 0, 0, 720),
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: false,
+        };
+        let topo_transient =
+            DisplayTopology::try_from_monitors(vec![m_uu_primary.clone(), m_dummy_secondary])
+                .unwrap();
+        let topo_uu_single = DisplayTopology::try_from_monitors(vec![m_uu_primary]).unwrap();
+
+        let mut cfg = NativeLayoutConfig {
+            fences: vec![
+                make_fence(1, "Coding", Some(FenceRole::DesktopBucket), None),
+                make_fence(4, "Misc", Some(FenceRole::DesktopBucket), None),
+            ],
+            ..Default::default()
+        };
+        cfg.fences[0].rect = Rect::new(1984, 160, 2255, 616);
+        cfg.fences[1].rect = Rect::new(2275, 547, 2560, 1060);
+        cfg.apply_topology(&topo_phys, (72, 72)).unwrap();
+
+        // Transient 2-monitor state with shrunk dummy secondary must NOT dump fences into x=-1024..0.
+        cfg.apply_topology(&topo_transient, (72, 72)).unwrap();
+        assert!(cfg.fences[0].rect.left >= 1800, "unexpected {:?}", cfg.fences[0].rect);
+        assert!(cfg.fences[1].rect.right <= 2622, "unexpected {:?}", cfg.fences[1].rect);
+
+        // Switching to clean 1-monitor UU Remote migrates from the clean physical snapshot, not corrupted coords.
+        cfg.apply_topology(&topo_uu_single, (72, 72)).unwrap();
+        assert!(cfg.fences[0].rect.left >= 1800, "unexpected {:?}", cfg.fences[0].rect);
+        assert!(cfg.fences[1].rect.right <= 2622, "unexpected {:?}", cfg.fences[1].rect);
+    }
+
+    #[test]
+    fn single_monitor_resolution_migration_preserves_right_dock_and_vertical_spacing() {
+        let m_2k = MonitorDescriptor {
+            device_key: r"\\?\DISPLAY#SKG27C3#real".into(),
+            friendly_name: "Q27 Plus".into(),
+            rect: Rect::new(0, 0, 2560, 1440),
+            work_area: Rect::new(0, 0, 2560, 1392),
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        let m_uu = MonitorDescriptor {
+            device_key: r"\\?\DISPLAY#DELD0E6#uu".into(),
+            friendly_name: "S2719DGF".into(),
+            rect: Rect::new(0, 0, 2622, 1206),
+            work_area: Rect::new(0, 0, 2622, 1158),
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        let topo_2k = DisplayTopology::try_from_monitors(vec![m_2k]).unwrap();
+        let topo_uu = DisplayTopology::try_from_monitors(vec![m_uu]).unwrap();
+
+        let original_rects = [
+            (1, Rect::new(1984, 160, 2255, 616)),
+            (2, Rect::new(1919, 629, 2255, 1093)),
+            (3, Rect::new(1703, 158, 1984, 616)),
+            (4, Rect::new(2275, 547, 2560, 1060)),
+            (5, Rect::new(1835, 0, 2255, 160)),
+            (6, Rect::new(2255, 0, 2560, 520)),
+            (7, Rect::new(2160, 1093, 2560, 1368)),
+        ];
+        let mut cfg = NativeLayoutConfig {
+            fences: original_rects
+                .iter()
+                .map(|(id, rect)| {
+                    let mut f = make_fence(*id, &format!("F{id}"), Some(FenceRole::DesktopBucket), None);
+                    f.rect = *rect;
+                    f
+                })
+                .collect(),
+            ..Default::default()
+        };
+        cfg.apply_topology(&topo_2k, (72, 72)).unwrap();
+        cfg.apply_topology(&topo_uu, (72, 72)).unwrap();
+
+        let rects: Vec<Rect> = cfg.fences.iter().map(|f| f.rect).collect();
+        // Right-aligned column fences (6, 4, 7) preserve right edge and stay stacked vertically without overlap.
+        assert_eq!(rects[5].right, 2622);
+        assert_eq!(rects[3].right, 2622);
+        assert_eq!(rects[6].right, 2622);
+        assert!(rects[5].bottom <= rects[3].top, "F6 {:?} overlaps F4 {:?}", rects[5], rects[3]);
+        assert!(rects[3].bottom <= rects[6].top, "F4 {:?} overlaps F7 {:?}", rects[3], rects[6]);
+        // Center column (5, 1, 2) keeps top-to-bottom ordering without overlap.
+        assert!(rects[4].bottom <= rects[0].top, "F5 {:?} overlaps F1 {:?}", rects[4], rects[0]);
+        assert!(rects[0].bottom <= rects[1].top, "F1 {:?} overlaps F2 {:?}", rects[0], rects[1]);
+        // Left column (3) does not overlap F1 horizontally.
+        assert!(rects[2].right <= rects[0].left, "F3 {:?} overlaps F1 {:?}", rects[2], rects[0]);
+    }
+
+    #[test]
+    fn ccd_device_key_fallback_reuses_compatible_snapshot() {
+        let m_hw = MonitorDescriptor {
+            device_key: r"\\?\DISPLAY#SKG27C3#real".into(),
+            friendly_name: "Q27 Plus".into(),
+            rect: Rect::new(0, 0, 2560, 1440),
+            work_area: Rect::new(0, 0, 2560, 1392),
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        let m_fallback = MonitorDescriptor {
+            device_key: r"\\.\DISPLAY1:target-256".into(),
+            friendly_name: "Q27 Plus".into(),
+            rect: Rect::new(0, 0, 2560, 1440),
+            work_area: Rect::new(0, 0, 2560, 1392),
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        let topo_hw = DisplayTopology::try_from_monitors(vec![m_hw]).unwrap();
+        let topo_fb = DisplayTopology::try_from_monitors(vec![m_fallback]).unwrap();
+
+        let mut cfg = NativeLayoutConfig {
+            fences: vec![make_fence(1, "Coding", Some(FenceRole::DesktopBucket), None)],
+            ..Default::default()
+        };
+        let expected_rect = Rect::new(1984, 160, 2255, 616);
+        cfg.fences[0].rect = expected_rect;
+        cfg.apply_topology(&topo_hw, (72, 72)).unwrap();
+
+        // Corrupt active fence rect slightly via a dummy state, then switch to CCD fallback key:
+        // compatible snapshot lookup restores expected_rect cleanly.
+        cfg.fences[0].rect = Rect::new(20, 20, 220, 220);
+        let report = cfg.apply_topology(&topo_fb, (72, 72)).unwrap();
+        assert!(report.restored_from_snapshot);
+        assert_eq!(cfg.fences[0].rect, expected_rect);
     }
 }

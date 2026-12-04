@@ -34,20 +34,21 @@ use desklite_win32::{
     FolderWatcher, FreeDesktopController, FreeDesktopEvent, HybridMenuOutcome, IconCache, TrayIcon,
     WM_APP_PORTAL_DIRTY, WM_APP_TRAY, all_desktop_dirs, allow_dark_mode_for_window,
     allow_foreground_self, append_lazy_desktop_background_submenu, apply_unified_menu_style,
-    bump_uncloak_generation, clear_prefetched_shell_menu, clipboard_has_files,
-    enable_dark_popup_menus, enable_per_monitor_dpi_v2, focus_window_now,
+    bump_uncloak_generation, classify_display_power_broadcast, clear_prefetched_shell_menu,
+    clipboard_has_files, enable_dark_popup_menus, enable_per_monitor_dpi_v2, focus_window_now,
     force_foreground_for_popup, foreground_window_handle, handle_active_shell_menu_msg,
     handle_autostart_cli_args, handle_watchdog_cli_args, hide_all_fences_immediately,
     install_desktop_z_win_event_hooks, install_ui_thread_cloak_hook,
     install_unhandled_exception_desktop_restore, invoke_shell_context_command, is_desktop_dir_path,
-    is_directly_on_desktop, is_display_wake_power_broadcast, is_shell_menu_cmd_id, is_vault_path,
-    launch_item_async, mark_z_reassert_shutting_down, migrate_vault_item_to_desktop,
-    pick_folder_dialog, post_reassert_all_fences_z, prefetch_shell_items_menu,
-    probe_display_topology, reassert_desktop_z_order_sync, refresh_cached_desktop_handles,
+    is_directly_on_desktop, is_shell_menu_cmd_id, is_vault_path, launch_item_async,
+    mark_z_reassert_shutting_down, migrate_vault_item_to_desktop, pick_folder_dialog,
+    post_reassert_all_fences_z, prefetch_shell_items_menu, probe_display_topology,
+    reassert_desktop_z_order_sync, refresh_cached_desktop_handles,
     register_power_and_session_notifications, restore_all_desktop_icons, scan_portal_directory,
-    set_external_foreground_notify_target, set_shell_desktop_icons_visible, set_window_cloaked,
-    set_window_rect_no_z, set_z_reassert_notify_target, show_hybrid_shell_items_menu,
-    spawn_desktop_watchdog, strip_alt_tab_from_host, unregister_power_and_session_notifications,
+    set_display_power_suspended, set_external_foreground_notify_target,
+    set_shell_desktop_icons_visible, set_window_cloaked, set_window_rect_no_z,
+    set_z_reassert_notify_target, show_hybrid_shell_items_menu, spawn_desktop_watchdog,
+    strip_alt_tab_from_host, unregister_power_and_session_notifications,
 };
 use egui::{Pos2, Vec2, ViewportBuilder, ViewportCommand, ViewportId, WindowLevel};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -72,13 +73,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 const DISPLAY_DEBOUNCE_TIMER: usize = 101;
-const DISPLAY_DEBOUNCE_MS: u32 = 150;
+const DISPLAY_DEBOUNCE_MS: u32 = 450;
+const DISPLAY_WAKE_DEBOUNCE_MS: u32 = 750;
 const PORTAL_DEBOUNCE_TIMER: usize = 102;
 const PORTAL_DEBOUNCE_MS: u32 = 160;
 const SHELL_VERIFY_TIMER_1: usize = 103;
-const SHELL_VERIFY_DELAY_1_MS: u32 = 250;
+const SHELL_VERIFY_DELAY_1_MS: u32 = 550;
 const SHELL_VERIFY_TIMER_2: usize = 104;
-const SHELL_VERIFY_DELAY_2_MS: u32 = 700;
+const SHELL_VERIFY_DELAY_2_MS: u32 = 1500;
 const TRANSIENT_RETRY_TIMER: usize = 105;
 const TRANSIENT_RETRY_MS: u32 = 350;
 const MAX_TRANSIENT_RETRIES: u8 = 8;
@@ -90,6 +92,8 @@ const PREFETCH_DEBOUNCE_TIMER: usize = 112;
 const PREFETCH_DEBOUNCE_DELAY_MS: u32 = 150;
 const HIDE_SAVE_DEBOUNCE_TIMER: usize = 113;
 const HIDE_SAVE_DEBOUNCE_DELAY_MS: u32 = 600;
+const POST_TOPOLOGY_REALIGN_TIMER: usize = 114;
+const POST_TOPOLOGY_REALIGN_MS: u32 = 900;
 
 const WM_APP_SYNC_WATCHERS: u32 = WM_APP + 20;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 21;
@@ -106,6 +110,7 @@ const WM_APP_REASSERT_DESKTOP_Z: u32 = WM_APP + 31;
 const WM_APP_SHOW_FENCE_ITEM_MENU: u32 = WM_APP + 32;
 const WM_APP_FAST_FREE_EVENT: u32 = WM_APP + 33;
 const WM_APP_PREFETCH_SHELL_MENU: u32 = WM_APP + 34;
+const WM_APP_SCHEDULE_POST_REALIGN: u32 = WM_APP + 35;
 
 const TRAY_CMD_NEW_BLANK: u32 = 1001;
 const TRAY_CMD_OPEN_SETTINGS: u32 = 1002;
@@ -678,6 +683,7 @@ struct HelperState {
     transient_retries: u8,
     dirty_desktop: bool,
     dirty_portals: HashSet<i32>,
+    display_powered_off: bool,
     shutting_down: bool,
 }
 
@@ -784,16 +790,35 @@ impl HelperState {
         }
     }
 
-    fn schedule_display_reprobe(&mut self) {
+    fn schedule_display_reprobe(&mut self, delay_ms: u32) {
         self.last_display_event = Instant::now();
         self.transient_retries = 0;
-        lock_unpoisoned(&self.shared).begin_topology_settling(Duration::from_millis(3500));
+        lock_unpoisoned(&self.shared).begin_topology_settling(Duration::from_millis(4500));
         let _ = unsafe { KillTimer(Some(self.hwnd), TRANSIENT_RETRY_TIMER) };
-        unsafe { SetTimer(Some(self.hwnd), DISPLAY_DEBOUNCE_TIMER, DISPLAY_DEBOUNCE_MS, None) };
+        let _ = unsafe { KillTimer(Some(self.hwnd), POST_TOPOLOGY_REALIGN_TIMER) };
+        unsafe { SetTimer(Some(self.hwnd), DISPLAY_DEBOUNCE_TIMER, delay_ms.max(100), None) };
+    }
+
+    fn pause_for_display_power_off(&mut self) {
+        self.display_powered_off = true;
+        set_display_power_suspended(true);
+        let _ = unsafe { KillTimer(Some(self.hwnd), DISPLAY_DEBOUNCE_TIMER) };
+        let _ = unsafe { KillTimer(Some(self.hwnd), TRANSIENT_RETRY_TIMER) };
+        let _ = unsafe { KillTimer(Some(self.hwnd), Z_REASSERT_TIMER_2) };
+        let _ = unsafe { KillTimer(Some(self.hwnd), SHELL_VERIFY_TIMER_1) };
+        let _ = unsafe { KillTimer(Some(self.hwnd), SHELL_VERIFY_TIMER_2) };
+        let _ = unsafe { KillTimer(Some(self.hwnd), POST_TOPOLOGY_REALIGN_TIMER) };
+        lock_unpoisoned(&self.shared).begin_topology_settling(Duration::from_secs(60));
+    }
+
+    fn resume_from_display_power_on(&mut self) {
+        self.display_powered_off = false;
+        set_display_power_suspended(false);
+        self.schedule_display_reprobe(DISPLAY_WAKE_DEBOUNCE_MS);
     }
 
     fn schedule_shell_reverify(&self) {
-        if self.shutting_down {
+        if self.shutting_down || self.display_powered_off {
             return;
         }
         unsafe {
@@ -1861,6 +1886,19 @@ unsafe extern "system" fn helper_wnd_proc(
             st.schedule_shell_reverify();
             LRESULT(0)
         }
+        WM_APP_SCHEDULE_POST_REALIGN => {
+            if !st.shutting_down && !st.display_powered_off {
+                unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        POST_TOPOLOGY_REALIGN_TIMER,
+                        POST_TOPOLOGY_REALIGN_MS,
+                        None,
+                    );
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_FREE_DESKTOP_EVENT => {
             st.egui_ctx.request_repaint_of(ViewportId::ROOT);
             LRESULT(0)
@@ -1885,7 +1923,10 @@ unsafe extern "system" fn helper_wnd_proc(
             LRESULT(0)
         }
         WM_APP_REASSERT_DESKTOP_Z => {
-            if !st.shutting_down && reassert_desktop_z_order_sync() {
+            if !st.shutting_down
+                && !st.display_powered_off
+                && reassert_desktop_z_order_sync()
+            {
                 unsafe {
                     SetTimer(Some(hwnd), Z_REASSERT_TIMER_2, Z_REASSERT_DELAY_2_MS, None);
                 }
@@ -1931,6 +1972,7 @@ unsafe extern "system" fn helper_wnd_proc(
             let _ = unsafe { KillTimer(Some(hwnd), Z_REASSERT_TIMER_2) };
             let _ = unsafe { KillTimer(Some(hwnd), PREFETCH_EXPIRE_TIMER) };
             let _ = unsafe { KillTimer(Some(hwnd), HIDE_SAVE_DEBOUNCE_TIMER) };
+            let _ = unsafe { KillTimer(Some(hwnd), POST_TOPOLOGY_REALIGN_TIMER) };
             clear_prefetched_shell_menu();
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -1999,38 +2041,53 @@ unsafe extern "system" fn helper_wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            st.schedule_display_reprobe();
+            if st.display_powered_off {
+                lock_unpoisoned(&st.shared).begin_topology_settling(Duration::from_secs(60));
+            } else {
+                st.schedule_display_reprobe(DISPLAY_DEBOUNCE_MS);
+            }
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
             if is_relevant_setting_change(wparam, lparam) {
-                st.schedule_display_reprobe();
+                if st.display_powered_off {
+                    lock_unpoisoned(&st.shared).begin_topology_settling(Duration::from_secs(60));
+                } else {
+                    st.schedule_display_reprobe(DISPLAY_DEBOUNCE_MS);
+                }
             }
             LRESULT(0)
         }
         WM_WTSSESSION_CHANGE => {
             if wparam.0 as u32 == WTS_SESSION_UNLOCK {
-                st.schedule_display_reprobe();
+                st.resume_from_display_power_on();
             }
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
-            if is_display_wake_power_broadcast(wparam, lparam) {
-                st.schedule_display_reprobe();
+            match classify_display_power_broadcast(wparam, lparam) {
+                Some(false) => st.pause_for_display_power_off(),
+                Some(true) => st.resume_from_display_power_on(),
+                None => {}
             }
             LRESULT(1)
         }
         WM_TIMER if wparam.0 == DISPLAY_DEBOUNCE_TIMER => {
-            if st.last_display_event.elapsed()
+            if st.display_powered_off {
+                let _ = unsafe { KillTimer(Some(hwnd), DISPLAY_DEBOUNCE_TIMER) };
+            } else if st.last_display_event.elapsed()
                 >= Duration::from_millis(u64::from(DISPLAY_DEBOUNCE_MS / 2))
             {
+                let _ = unsafe { KillTimer(Some(hwnd), DISPLAY_DEBOUNCE_TIMER) };
                 st.try_probe_topology_and_notify();
             }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TRANSIENT_RETRY_TIMER => {
             let _ = unsafe { KillTimer(Some(hwnd), TRANSIENT_RETRY_TIMER) };
-            st.try_probe_topology_and_notify();
+            if !st.display_powered_off && !st.shutting_down {
+                st.try_probe_topology_and_notify();
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == PORTAL_DEBOUNCE_TIMER => {
@@ -2051,13 +2108,40 @@ unsafe extern "system" fn helper_wnd_proc(
         }
         WM_TIMER if wparam.0 == SHELL_VERIFY_TIMER_1 || wparam.0 == SHELL_VERIFY_TIMER_2 => {
             let _ = unsafe { KillTimer(Some(hwnd), wparam.0) };
-            if !st.shutting_down {
+            if !st.shutting_down && !st.display_powered_off {
                 if st.tray.is_none() {
                     st.tray = TrayIcon::new(hwnd, 1, "DeskLite 桌面整理").ok();
                 }
                 let _ = set_shell_desktop_icons_visible(false);
                 refresh_cached_desktop_handles();
                 post_reassert_all_fences_z();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == POST_TOPOLOGY_REALIGN_TIMER => {
+            let _ = unsafe { KillTimer(Some(hwnd), POST_TOPOLOGY_REALIGN_TIMER) };
+            if !st.shutting_down && !st.display_powered_off {
+                let (topo, fences_snap, hwnd_to_fence_snap, fence_ids) = {
+                    let guard = lock_unpoisoned(&st.shared);
+                    let ids: Vec<i32> = guard.config.fences.iter().map(|f| f.id).collect();
+                    (
+                        guard.topology.clone(),
+                        guard.config.fences.clone(),
+                        guard.hwnd_to_fence.clone(),
+                        ids,
+                    )
+                };
+                move_live_windows_to_topology(&topo, &fences_snap, &hwnd_to_fence_snap);
+                if let Some(ctrl) = lock_unpoisoned(&st.free_desktop_ctrl).as_ref().cloned() {
+                    ctrl.set_bounds(topo.virtual_work_area());
+                }
+                let _ = set_shell_desktop_icons_visible(false);
+                post_reassert_all_fences_z();
+                let guard = lock_unpoisoned(&st.shared);
+                for fid in fence_ids {
+                    guard.request_repaint_fence(&st.egui_ctx, fid);
+                }
+                st.egui_ctx.request_repaint_of(ViewportId::ROOT);
             }
             LRESULT(0)
         }
@@ -2087,7 +2171,7 @@ unsafe extern "system" fn helper_wnd_proc(
         }
         WM_TIMER if wparam.0 == Z_REASSERT_TIMER_2 => {
             let _ = unsafe { KillTimer(Some(hwnd), Z_REASSERT_TIMER_2) };
-            if !st.shutting_down {
+            if !st.shutting_down && !st.display_powered_off {
                 reassert_desktop_z_order_sync();
             }
             LRESULT(0)
@@ -2210,6 +2294,7 @@ fn spawn_win32_helper(
             transient_retries: 0,
             dirty_desktop: false,
             dirty_portals: HashSet::new(),
+            display_powered_off: false,
             shutting_down: false,
         });
         helper.rebuild_watchers();
@@ -2442,14 +2527,15 @@ impl DeskLiteEguiApp {
         };
 
         move_live_windows_to_topology(&topo, &fences_snap, &hwnd_to_fence_snap);
-        self.free_desktop_ctrl.set_bounds(topo.virtual_bounds());
+        self.free_desktop_ctrl.set_bounds(topo.virtual_work_area());
         self.push_free_desktop_snapshot();
-        lock_unpoisoned(&self.shared).finish_topology_settling(Duration::from_millis(250));
+        lock_unpoisoned(&self.shared).finish_topology_settling(Duration::from_millis(1200));
 
         if !self.shutting_down {
             let _ = set_shell_desktop_icons_visible(false);
             post_reassert_all_fences_z();
             self.schedule_shell_reverify();
+            self.post_helper(WM_APP_SCHEDULE_POST_REALIGN, WPARAM(0), LPARAM(0));
         }
 
         let guard = lock_unpoisoned(&self.shared);

@@ -120,11 +120,15 @@ impl Drop for PowerSessionNotificationGuard {
     }
 }
 
-/// Returns `true` when a `WM_POWERBROADCAST` message indicates system/display wake or display power-on.
-pub fn is_display_wake_power_broadcast(wparam: WPARAM, lparam: LPARAM) -> bool {
+/// Classifies a `WM_POWERBROADCAST` message into `Some(true)` (display/system waking or
+/// monitor powering on), `Some(false)` (monitor powering off or system suspending), or `None`.
+pub fn classify_display_power_broadcast(wparam: WPARAM, lparam: LPARAM) -> Option<bool> {
     let code = wparam.0 as u32;
+    if code == PBT_APMSUSPEND {
+        return Some(false);
+    }
     if code == PBT_APMRESUMEAUTOMATIC || code == PBT_APMRESUMESUSPEND {
-        return true;
+        return Some(true);
     }
     if code == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
         let pbs = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
@@ -134,10 +138,15 @@ pub fn is_display_wake_power_broadcast(wparam: WPARAM, lparam: LPARAM) -> bool {
         {
             // POWERBROADCAST_SETTING.Data is a trailing flexible-array member declared as [u8; 1].
             let state = unsafe { std::ptr::read_unaligned(pbs.Data.as_ptr().cast::<u32>()) };
-            return state != 0;
+            return Some(state != 0);
         }
     }
-    false
+    None
+}
+
+/// Returns `true` when a `WM_POWERBROADCAST` message indicates system/display wake or display power-on.
+pub fn is_display_wake_power_broadcast(wparam: WPARAM, lparam: LPARAM) -> bool {
+    classify_display_power_broadcast(wparam, lparam) == Some(true)
 }
 
 #[derive(Debug, Clone)]
@@ -414,4 +423,58 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C)]
+    struct TestPowerSetting {
+        setting: windows::core::GUID,
+        data_len: u32,
+        data: u32,
+    }
+
+    #[test]
+    fn classifies_power_suspend_wake_and_display_state() {
+        assert_eq!(
+            classify_display_power_broadcast(WPARAM(PBT_APMSUSPEND as usize), LPARAM(0)),
+            Some(false)
+        );
+        assert_eq!(
+            classify_display_power_broadcast(WPARAM(PBT_APMRESUMEAUTOMATIC as usize), LPARAM(0)),
+            Some(true)
+        );
+        assert_eq!(
+            classify_display_power_broadcast(WPARAM(PBT_APMRESUMESUSPEND as usize), LPARAM(0)),
+            Some(true)
+        );
+
+        let off = TestPowerSetting {
+            setting: GUID_CONSOLE_DISPLAY_STATE,
+            data_len: 4,
+            data: 0,
+        };
+        assert_eq!(
+            classify_display_power_broadcast(
+                WPARAM(PBT_POWERSETTINGCHANGE as usize),
+                LPARAM(&raw const off as isize),
+            ),
+            Some(false)
+        );
+
+        let on = TestPowerSetting {
+            setting: GUID_MONITOR_POWER_ON,
+            data_len: 4,
+            data: 1,
+        };
+        assert_eq!(
+            classify_display_power_broadcast(
+                WPARAM(PBT_POWERSETTINGCHANGE as usize),
+                LPARAM(&raw const on as isize),
+            ),
+            Some(true)
+        );
+    }
 }

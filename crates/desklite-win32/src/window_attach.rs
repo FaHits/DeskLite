@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CBT_CREATEWNDW, CHILDID_SELF, CWPSTRUCT, CallNextHookEx,
     CallWindowProcW, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, FindWindowW, GW_HWNDNEXT, GW_HWNDPREV,
-    GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GWLP_WNDPROC, GetClassNameW, GetCursorPos,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GWLP_WNDPROC, GetClassNameW, GetCursorPos,
     GetDesktopWindow, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, HCBT_CREATEWND, HHOOK, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM,
@@ -86,6 +86,7 @@ static EXTERNAL_FG_NOTIFY_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic:
 static RENAME_POPUP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LAST_SHOW_REASSERT_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
 static Z_REASSERT_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static DISPLAY_POWER_SUSPENDED: AtomicBool = AtomicBool::new(false);
 static UNCLOAK_GENERATION: AtomicUsize = AtomicUsize::new(1);
 static LAST_REASSERT_COMPLETE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_REORDER_EVENT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -157,6 +158,20 @@ fn elapsed_since_ms(now_ms: u64, prev_ms: u64) -> Option<u64> {
 /// Marks the desktop Z-order subsystem as shutting down so hooks and async reasserts stop immediately.
 pub fn mark_z_reassert_shutting_down() {
     Z_REASSERT_SHUTTING_DOWN.store(true, Ordering::Release);
+}
+
+/// Suspends or resumes background desktop Z-order reassertion during monitor power-off / sleep.
+/// Waking resets stale circuit-breaker state and opens a brief reorder cooldown for Explorer / wallpaper hosts.
+pub fn set_display_power_suspended(suspended: bool) {
+    DISPLAY_POWER_SUSPENDED.store(suspended, Ordering::Release);
+    if !suspended {
+        REASSERT_CIRCUIT_BREAKER.reset_compliant();
+        LAST_REASSERT_COMPLETE_MS.store(monotonic_ms(), Ordering::Release);
+    }
+}
+
+pub fn is_display_power_suspended() -> bool {
+    DISPLAY_POWER_SUSPENDED.load(Ordering::Acquire)
 }
 
 /// Returns the active uncloak generation token used to discard stale `WM_APP_UNCLOAK` messages.
@@ -853,9 +868,20 @@ unsafe fn is_wallpaper_host_window(hwnd: HWND) -> bool {
     if !ok || len == 0 {
         return false;
     }
+    let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+    if let Ok(owner) = owner
+        && !owner.is_invalid()
+        && unsafe { is_desktop_shell_class(owner) }
+    {
+        return true;
+    }
     let path = String::from_utf16_lossy(&buf[..len as usize]);
     let lower = path.to_ascii_lowercase();
-    lower.ends_with("\\wallpaper64.exe") || lower.ends_with("\\wallpaper32.exe")
+    lower.ends_with("\\wallpaper64.exe")
+        || lower.ends_with("\\wallpaper32.exe")
+        || lower.ends_with("\\webwallpaper32.exe")
+        || lower.ends_with("\\webwallpaper64.exe")
+        || (lower.contains("wallpaper_engine") && lower.ends_with("\\ui32.exe"))
 }
 
 /// Shared classifier for genuine visible, non-topmost, non-toolwindow external app windows
@@ -1216,7 +1242,9 @@ fn compute_z_chain_plan(
 /// Returns `true` if a Z-reorder pass actually executed, or `false` if skipped.
 pub fn reassert_desktop_z_order_sync() -> bool {
     Z_REASSERT_QUEUED.store(false, Ordering::Release);
-    if Z_REASSERT_SHUTTING_DOWN.load(Ordering::Acquire) {
+    if Z_REASSERT_SHUTTING_DOWN.load(Ordering::Acquire)
+        || DISPLAY_POWER_SUSPENDED.load(Ordering::Acquire)
+    {
         return false;
     }
     if is_in_size_move() {
@@ -1251,11 +1279,18 @@ pub fn reassert_desktop_z_order_sync() -> bool {
             continue;
         }
         let cur_owner = unsafe { GetWindowLongPtrW(h, GWLP_HWNDPARENT) };
-        if cur_owner != analysis.live_owner {
+        let owner_valid = analysis.live_owner != 0
+            && unsafe {
+                let oh = HWND(analysis.live_owner as *mut _);
+                IsWindow(Some(oh)).as_bool() && IsWindowVisible(oh).as_bool()
+            };
+        if owner_valid && cur_owner != analysis.live_owner {
             unsafe { SetWindowLongPtrW(h, GWLP_HWNDPARENT, analysis.live_owner) };
         }
         if let Some(e) = lock_unpoisoned(orig_procs()).get_mut(&raw) {
-            e.owner_hwnd = analysis.live_owner;
+            if owner_valid {
+                e.owner_hwnd = analysis.live_owner;
+            }
             e.pending_z = false;
         }
     }
@@ -1508,7 +1543,9 @@ unsafe extern "system" fn desktop_z_win_event_proc(
     _event_thread: u32,
     event_time: u32,
 ) {
-    if Z_REASSERT_SHUTTING_DOWN.load(Ordering::Acquire) {
+    if Z_REASSERT_SHUTTING_DOWN.load(Ordering::Acquire)
+        || DISPLAY_POWER_SUSPENDED.load(Ordering::Acquire)
+    {
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND && !hwnd.is_invalid() {
@@ -1649,7 +1686,9 @@ pub fn install_desktop_z_win_event_hooks() -> DesktopZHookGuard {
 /// `set_z_reassert_notify_target` has been configured, multiple triggers coalesce into a single
 /// helper-window message so `[Fence_1..k, FreeDesktop]` reorder atomically in one sequence.
 pub fn post_reassert_all_fences_z() {
-    if Z_REASSERT_SHUTTING_DOWN.load(Ordering::Acquire) {
+    if Z_REASSERT_SHUTTING_DOWN.load(Ordering::Acquire)
+        || DISPLAY_POWER_SUSPENDED.load(Ordering::Acquire)
+    {
         return;
     }
     if is_in_size_move() {
@@ -2582,5 +2621,14 @@ mod tests {
         assert_ne!(g2, 0);
         assert!(is_stale_uncloak_wparam(WPARAM(g1)));
         assert!(!is_stale_uncloak_wparam(WPARAM(g2)));
+    }
+
+    #[test]
+    fn display_power_suspended_toggles_and_resets_breaker() {
+        set_display_power_suspended(true);
+        assert!(is_display_power_suspended());
+        assert!(!reassert_desktop_z_order_sync());
+        set_display_power_suspended(false);
+        assert!(!is_display_power_suspended());
     }
 }

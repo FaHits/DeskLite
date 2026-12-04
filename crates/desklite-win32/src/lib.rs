@@ -62,8 +62,8 @@ pub use drag_out::{
     start_file_drag_out_async,
 };
 pub use events::{
-    DisplayEventKind, PowerSessionNotificationGuard, is_display_wake_power_broadcast,
-    register_power_and_session_notifications, run_event_monitor,
+    DisplayEventKind, PowerSessionNotificationGuard, classify_display_power_broadcast,
+    is_display_wake_power_broadcast, register_power_and_session_notifications, run_event_monitor,
     unregister_power_and_session_notifications,
 };
 pub use fence_poc::{FencePocConfig, run_bottom_fence_poc};
@@ -103,13 +103,14 @@ pub use window_attach::{
     find_window_by_exact_title, focus_window_now, force_foreground_for_popup,
     foreground_window_handle, free_desktop_hwnd, hide_all_fences_immediately, inspector_hwnd,
     install_desktop_z_win_event_hooks, install_ui_thread_cloak_hook, invalidate_window_no_erase,
-    is_ctrl_key_down, is_file_drag_active, is_free_desktop_hwnd, is_in_size_move,
-    is_popup_menu_hwnd, is_primary_mouse_down, live_sizemove_rect_for_hwnd,
+    is_ctrl_key_down, is_display_power_suspended, is_file_drag_active, is_free_desktop_hwnd,
+    is_in_size_move, is_popup_menu_hwnd, is_primary_mouse_down, live_sizemove_rect_for_hwnd,
     mark_z_reassert_shutting_down, move_window_no_z, post_reassert_all_fences_z,
     post_uncloak_after_swap, post_window_message, promote_fence_above_siblings,
     reassert_desktop_z_order_sync, rename_popup_hwnd, set_active_text_edit_hwnd,
-    set_external_foreground_notify_target, set_file_drag_active, set_hwnd_locked,
-    set_inspector_hwnd, set_rename_popup_hwnd, set_window_clip_rect, set_window_cloaked,
-    set_window_rect_no_z, set_z_reassert_notify_target, strip_alt_tab_from_host,
-    style_floating_inspector_window, take_win32_hotkeys, window_outer_rect,
+    set_display_power_suspended, set_external_foreground_notify_target, set_file_drag_active,
+    set_hwnd_locked, set_inspector_hwnd, set_rename_popup_hwnd, set_window_clip_rect,
+    set_window_cloaked, set_window_rect_no_z, set_z_reassert_notify_target,
+    strip_alt_tab_from_host, style_floating_inspector_window, take_win32_hotkeys,
+    window_outer_rect,
 };
